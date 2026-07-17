@@ -20,6 +20,8 @@ POLICY = {
     "timeout_seconds": 120,
 }
 
+REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
+
 
 def _write(path: Path, content: str = "") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -94,6 +96,20 @@ def _harness(
         content_hash=hash_tree(harness),
     )
     return asset, package
+
+
+def _repository_harness(harness_root: Path) -> HarnessAsset:
+    package_name = harness_root.parent.name
+    return HarnessAsset(
+        asset_id=f"harness:{package_name}",
+        kind="harness",
+        path=str(harness_root),
+        owner="repository",
+        package_name=package_name,
+        resolved_path=str(harness_root.resolve()),
+        setup_path=str(harness_root / "setup.py"),
+        content_hash="not-used-by-validation",
+    )
 
 
 VALID_CLI = """\
@@ -408,6 +424,51 @@ def test_python_floor_below_310_is_a_failure(tmp_path):
 
     assert result.status is Status.FAIL
     assert ">=3.10" in result.message
+
+
+@pytest.mark.parametrize(
+    "namespace_path",
+    [
+        "chromadb/agent-harness/cli_anything/__init__.py",
+        "comfyui/agent-harness/cli_anything/__init__.py",
+        "godot/agent-harness/cli_anything/__init__.py",
+        "intelwatch/agent-harness/cli_anything/__init__.py",
+        "obsidian/agent-harness/cli_anything/__init__.py",
+        "pm2/agent-harness/cli_anything/__init__.py",
+        "seaclip/agent-harness/cli_anything/__init__.py",
+        "videocaptioner/agent-harness/cli_anything/__init__.py",
+    ],
+)
+def test_repository_namespace_is_pep420(namespace_path):
+    namespace_init = REPOSITORY_ROOT / namespace_path
+    asset = _repository_harness(namespace_init.parents[1])
+    result = next(
+        result
+        for result in validate_harness(asset, ())
+        if result.check_id == "pep420-namespace"
+    )
+
+    assert not namespace_init.exists(), result.message
+    assert result.status is Status.PASS
+
+
+@pytest.mark.parametrize(
+    "setup_path",
+    [
+        "intelwatch/agent-harness/setup.py",
+        "mubu/agent-harness/setup.py",
+    ],
+)
+def test_repository_python_floor_is_at_least_310(setup_path):
+    setup_file = REPOSITORY_ROOT / setup_path
+    asset = _repository_harness(setup_file.parent)
+    result = next(
+        result
+        for result in validate_harness(asset, ())
+        if result.check_id == "python-floor"
+    )
+
+    assert result.status is Status.PASS, result.message
 
 
 def test_json_and_default_repl_are_portable_cli_requirements(tmp_path):

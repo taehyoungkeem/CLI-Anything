@@ -33,6 +33,7 @@ setup(
     version=PACKAGE_VERSION,
     description="Agent-oriented CLI bridge for the Mubu desktop app",
     py_modules=["mubu_probe"],
+    python_requires=">=3.10",
     install_requires=["click>=8.0"],
     packages=find_namespace_packages(include=["cli_anything.*"]),
     include_package_data=True,
