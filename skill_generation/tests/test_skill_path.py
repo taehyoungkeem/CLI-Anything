@@ -62,6 +62,12 @@ def _load_repl_skin(utils_dir: Path):
     return mod.ReplSkin
 
 
+def _make_skin(repl_skin, tmp_path: Path, **kwargs):
+    """Construct ReplSkin without writing persistent history to the real home."""
+    kwargs.setdefault("history_file", str(tmp_path / "history"))
+    return repl_skin("demo", version="1.0.0", **kwargs)
+
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
@@ -73,7 +79,7 @@ class TestSkillPathAutoDetect:
         utils = _build_package_tree(tmp_path)
         ReplSkin = _load_repl_skin(utils)
 
-        skin = ReplSkin("demo", version="1.0.0")
+        skin = _make_skin(ReplSkin, tmp_path)
 
         expected = str(tmp_path / "cli_anything" / "demo" / "skills" / "SKILL.md")
         assert skin.skill_path == expected
@@ -82,7 +88,7 @@ class TestSkillPathAutoDetect:
         utils = _build_package_tree(tmp_path)
         ReplSkin = _load_repl_skin(utils)
 
-        skin = ReplSkin("demo", version="1.0.0")
+        skin = _make_skin(ReplSkin, tmp_path)
 
         assert os.path.isabs(skin.skill_path)
 
@@ -90,7 +96,7 @@ class TestSkillPathAutoDetect:
         utils = _build_package_tree(tmp_path)
         ReplSkin = _load_repl_skin(utils)
 
-        skin = ReplSkin("demo", version="1.0.0")
+        skin = _make_skin(ReplSkin, tmp_path)
 
         assert Path(skin.skill_path).is_file()
 
@@ -100,7 +106,7 @@ class TestSkillPathAutoDetect:
         (tmp_path / "cli_anything" / "demo" / "skills" / "SKILL.md").unlink()
 
         ReplSkin = _load_repl_skin(utils)
-        skin = ReplSkin("demo", version="1.0.0")
+        skin = _make_skin(ReplSkin, tmp_path)
 
         assert skin.skill_path is None
 
@@ -108,35 +114,43 @@ class TestSkillPathAutoDetect:
         utils = _build_package_tree(tmp_path)
         ReplSkin = _load_repl_skin(utils)
 
-        skin = ReplSkin("demo", version="1.0.0", skill_path="/custom/SKILL.md")
+        skin = _make_skin(ReplSkin, tmp_path, skill_path="/custom/SKILL.md")
 
         assert skin.skill_path == "/custom/SKILL.md"
 
-
-class TestSkillPathInBanner:
-    """The REPL banner should display the skill path when present."""
-
-    def test_banner_shows_skill_path(self, tmp_path, capsys):
+    def test_explicit_history_file_is_preserved(self, tmp_path):
         utils = _build_package_tree(tmp_path)
         ReplSkin = _load_repl_skin(utils)
 
-        skin = ReplSkin("demo", version="1.0.0")
+        skin = _make_skin(ReplSkin, tmp_path)
+
+        assert skin.history_file == str(tmp_path / "history")
+
+
+class TestSkillPathInBanner:
+    """The REPL banner should display the global skill path."""
+
+    def test_banner_shows_global_skill_path(self, tmp_path, capsys):
+        utils = _build_package_tree(tmp_path)
+        ReplSkin = _load_repl_skin(utils)
+
+        skin = _make_skin(ReplSkin, tmp_path)
         skin.print_banner()
 
         output = capsys.readouterr().out
-        assert "Skill:" in output
+        assert "Global skill:" in output
         assert "SKILL.md" in output
 
-    def test_banner_omits_skill_when_missing(self, tmp_path, capsys):
+    def test_banner_shows_global_skill_when_packaged_skill_missing(self, tmp_path, capsys):
         utils = _build_package_tree(tmp_path)
         (tmp_path / "cli_anything" / "demo" / "skills" / "SKILL.md").unlink()
 
         ReplSkin = _load_repl_skin(utils)
-        skin = ReplSkin("demo", version="1.0.0")
+        skin = _make_skin(ReplSkin, tmp_path)
         skin.print_banner()
 
         output = capsys.readouterr().out
-        assert "Skill:" not in output
+        assert "Global skill:" in output
 
 
 class TestInstalledHarnesses:
