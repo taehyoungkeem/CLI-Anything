@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from auditlib.discovery import SkillRoot, discover_harnesses, discover_skills, hash_tree
+from auditlib.models import AuditReport
 
 
 def _write(path: Path, content: str = "") -> None:
@@ -44,6 +45,124 @@ def test_detects_broken_skill_directory_symlink(tmp_path):
     assert assets[0].is_symlink is True
     assert assets[0].broken_symlink is True
     assert assets[0].resolved_path == str(missing_target.resolve(strict=False))
+
+
+def test_cyclic_skill_directory_symlink_is_recorded_and_discovery_continues(tmp_path):
+    root = tmp_path / "skills"
+    root.mkdir()
+    cyclic_link = root / "cyclic-skill"
+    cyclic_link.symlink_to(cyclic_link, target_is_directory=True)
+    _write(root / "valid-skill" / "SKILL.md", "---\nname: valid-skill\n---\n")
+
+    assets = discover_skills(
+        [SkillRoot(root, owner="personal", required_profile="openai-codex")]
+    )
+
+    by_id = {asset.asset_id: asset for asset in assets}
+    assert set(by_id) == {"skill:cyclic-skill", "skill:valid-skill"}
+    assert by_id["skill:cyclic-skill"].broken_symlink is True
+    assert by_id["skill:cyclic-skill"].resolved_path == str(cyclic_link.absolute())
+    assert by_id["skill:cyclic-skill"].content_hash is None
+
+
+def test_frontmatter_name_allows_yaml_comments(tmp_path):
+    root = tmp_path / "skills"
+    _write(
+        root / "folder-name" / "SKILL.md",
+        "---\nname: actual-name # an ordinary YAML comment\n---\n",
+    )
+
+    asset = discover_skills(
+        [SkillRoot(root, owner="personal", required_profile="openai-codex")]
+    )[0]
+
+    assert asset.asset_id == "skill:actual-name"
+
+
+def test_frontmatter_name_decodes_yaml_quoted_escapes(tmp_path):
+    root = tmp_path / "skills"
+    _write(
+        root / "folder-name" / "SKILL.md",
+        '---\nname: "actual\\x2Dname"\n---\n',
+    )
+
+    asset = discover_skills(
+        [SkillRoot(root, owner="personal", required_profile="openai-codex")]
+    )[0]
+
+    assert asset.asset_id == "skill:actual-name"
+
+
+def test_skill_inventory_serializes_all_source_classifications(tmp_path):
+    personal_root = tmp_path / "active" / "personal"
+    system_root = tmp_path / "active" / "system"
+    provider_root = tmp_path / "active" / "provider"
+    repository_root = tmp_path / "repo" / "skills"
+    harness_root = (
+        tmp_path
+        / "repo"
+        / "demo"
+        / "agent-harness"
+        / "cli_anything"
+        / "demo"
+        / "skills"
+    )
+    fixtures = [
+        (personal_root / "personal-skill", "personal-skill"),
+        (system_root / "system-skill", "system-skill"),
+        (provider_root / "provider-skill", "provider-skill"),
+        (repository_root / "repository-skill", "repository-skill"),
+        (harness_root, "harness-local-skill"),
+    ]
+    for skill_path, name in fixtures:
+        _write(skill_path / "SKILL.md", f"---\nname: {name}\n---\n")
+
+    assets = discover_skills(
+        [
+            SkillRoot(personal_root, "personal", "openai-codex"),
+            SkillRoot(system_root, "system-managed", "openai-codex"),
+            SkillRoot(provider_root, "plugin-managed", "provider-extension"),
+            SkillRoot(repository_root, "repository", "agent-skills-standard"),
+            SkillRoot(harness_root, "repository", "agent-skills-standard"),
+        ]
+    )
+
+    records = {
+        record["asset_id"]: record
+        for record in AuditReport(assets, []).to_dict()["assets"]
+    }
+    expected = {
+        "skill:personal-skill": ("personal", "openai-codex", personal_root),
+        "skill:system-skill": ("system-managed", "openai-codex", system_root),
+        "skill:provider-skill": (
+            "plugin-managed",
+            "provider-extension",
+            provider_root,
+        ),
+        "skill:repository-skill": (
+            "repository",
+            "agent-skills-standard",
+            repository_root,
+        ),
+        "skill:harness-local-skill": (
+            "repository",
+            "agent-skills-standard",
+            harness_root,
+        ),
+    }
+    skill_specific_fields = {
+        "required_profile",
+        "resolved_path",
+        "source_root",
+        "is_symlink",
+        "broken_symlink",
+        "content_hash",
+    }
+    for asset_id, (owner, profile, source_root) in expected.items():
+        assert records[asset_id]["owner"] == owner
+        assert records[asset_id]["required_profile"] == profile
+        assert records[asset_id]["source_root"] == str(source_root)
+        assert skill_specific_fields <= records[asset_id].keys()
 
 
 def test_discovers_harness_from_agent_harness_setup(tmp_path):

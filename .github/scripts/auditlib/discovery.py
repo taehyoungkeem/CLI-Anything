@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import hashlib
-import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
+import yaml
+
 from .models import Asset
-
-
-_FRONTMATTER_NAME = re.compile(r"^name\s*:\s*(.*?)\s*$")
 
 
 @dataclass(frozen=True)
@@ -41,6 +39,18 @@ class SkillAsset(Asset):
     def symlink_broken(self) -> bool:
         """Alias that reads naturally in report and policy code."""
         return self.broken_symlink
+
+    def to_dict(self) -> dict[str, object]:
+        """Return base identity and skill-specific inventory evidence."""
+        return {
+            **super().to_dict(),
+            "required_profile": self.required_profile,
+            "resolved_path": self.resolved_path,
+            "source_root": self.source_root,
+            "is_symlink": self.is_symlink,
+            "broken_symlink": self.broken_symlink,
+            "content_hash": self.content_hash,
+        }
 
 
 @dataclass(frozen=True)
@@ -110,7 +120,7 @@ def discover_skills(roots: Iterable[SkillRoot]) -> list[SkillAsset]:
                 path=str(skill_path),
                 owner=declared_root.owner,
                 required_profile=declared_root.required_profile,
-                resolved_path=str(skill_path.resolve(strict=False)),
+                resolved_path=str(_safe_resolve(skill_path)),
                 source_root=str(declared_root.path),
                 is_symlink=skill_path.is_symlink(),
                 broken_symlink=broken_symlink,
@@ -180,17 +190,31 @@ def _read_skill_name(skill_file: Path, fallback: str) -> str:
     if not lines or lines[0].strip() != "---":
         return fallback
 
-    for line in lines[1:]:
-        if line.strip() == "---":
-            break
-        match = _FRONTMATTER_NAME.match(line)
-        if match is None:
-            continue
-        value = match.group(1).strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
-            value = value[1:-1]
-        return value or fallback
+    try:
+        closing_delimiter = next(
+            index
+            for index, line in enumerate(lines[1:], start=1)
+            if line.strip() == "---"
+        )
+    except StopIteration:
+        return fallback
+
+    try:
+        frontmatter = yaml.safe_load("\n".join(lines[1:closing_delimiter]))
+    except yaml.YAMLError:
+        return fallback
+    if isinstance(frontmatter, dict):
+        name = frontmatter.get("name")
+        if isinstance(name, str) and name:
+            return name
     return fallback
+
+
+def _safe_resolve(path: Path) -> Path:
+    try:
+        return path.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return path.absolute()
 
 
 def _harness_package_name(harness_path: Path) -> str | None:

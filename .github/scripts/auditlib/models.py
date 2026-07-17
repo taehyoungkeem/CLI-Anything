@@ -33,7 +33,7 @@ class Asset:
     path: str
     owner: str
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, object]:
         """Return a JSON-ready representation with stable key order."""
         return {
             "asset_id": self.asset_id,
