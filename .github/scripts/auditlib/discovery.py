@@ -60,10 +60,11 @@ class HarnessAsset(Asset):
     """A discovered repository harness and its filesystem package identity."""
 
     package_name: str | None
-    resolved_root: str
-    source_root: str
     setup_path: str
     content_hash: str
+    resolved_root: str | None = None
+    resolved_path: str | None = None
+    source_root: str | None = None
     distribution_name: str | None = None
     declared_version: str | None = None
     python_requires: str | None = None
@@ -80,6 +81,16 @@ class HarnessAsset(Asset):
 
     def __post_init__(self) -> None:
         super().__post_init__()
+        resolved_root = self.resolved_root or self.resolved_path
+        if self.resolved_root and self.resolved_path:
+            if self.resolved_root != self.resolved_path:
+                raise ValueError("resolved_root and resolved_path must identify the same path")
+        if resolved_root is None:
+            resolved_root = str(Path(self.path).resolve(strict=False))
+        source_root = self.source_root or _legacy_harness_source_root(self.path)
+        object.__setattr__(self, "resolved_root", resolved_root)
+        object.__setattr__(self, "resolved_path", resolved_root)
+        object.__setattr__(self, "source_root", source_root)
         object.__setattr__(
             self,
             "dependencies",
@@ -89,17 +100,13 @@ class HarnessAsset(Asset):
         object.__setattr__(self, "package_candidates", tuple(self.package_candidates))
         object.__setattr__(self, "setup_errors", tuple(self.setup_errors))
 
-    @property
-    def resolved_path(self) -> str:
-        """Backward-compatible name for the resolved harness root."""
-        return self.resolved_root
-
     def to_dict(self) -> dict[str, object]:
         """Return all import-free harness discovery evidence."""
         return {
             **super().to_dict(),
             "package_name": self.package_name,
             "resolved_root": self.resolved_root,
+            "resolved_path": self.resolved_path,
             "source_root": self.source_root,
             "setup_path": self.setup_path,
             "content_hash": self.content_hash,
@@ -130,6 +137,14 @@ class HarnessAsset(Asset):
             if isinstance(value, list):
                 values[name] = tuple(str(item) for item in value)
         return cls(**values)  # type: ignore[arg-type]
+
+
+def _legacy_harness_source_root(path: str) -> str:
+    """Infer the repository root encoded by the historical harness path."""
+    harness_path = Path(path)
+    if harness_path.name == "agent-harness" and len(harness_path.parents) >= 2:
+        return str(harness_path.parent.parent)
+    return str(harness_path.parent)
 
 
 def hash_tree(path: Path) -> str:

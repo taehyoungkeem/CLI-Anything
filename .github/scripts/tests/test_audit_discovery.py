@@ -244,6 +244,7 @@ def test_harness_discovery_populates_and_round_trips_static_metadata(tmp_path):
     assert asset.packaged_skill == str(packaged_skill)
     assert asset.backend_type == "local-http-server"
     assert record["resolved_root"] == str(harness.resolve())
+    assert record["resolved_path"] == record["resolved_root"]
     assert {
         "package_name",
         "resolved_root",
@@ -258,6 +259,76 @@ def test_harness_discovery_populates_and_round_trips_static_metadata(tmp_path):
         "packaged_skill",
         "backend_type",
     } <= record.keys()
+    assert HarnessAsset.from_dict(record) == asset
+
+
+def test_harness_asset_constructor_accepts_legacy_resolved_path(tmp_path):
+    harness = tmp_path / "demo" / "agent-harness"
+    resolved = str(harness.resolve())
+
+    asset = HarnessAsset(
+        asset_id="harness:demo",
+        kind="harness",
+        path=str(harness),
+        owner="repository",
+        package_name="demo",
+        resolved_path=resolved,
+        setup_path=str(harness / "setup.py"),
+        content_hash="fixture-hash",
+    )
+
+    assert asset.resolved_root == resolved
+    assert asset.resolved_path == resolved
+    assert asset.source_root == str(tmp_path)
+
+
+def test_legacy_harness_record_round_trips_into_deterministic_new_schema(tmp_path):
+    harness = tmp_path / "demo" / "agent-harness"
+    legacy = {
+        "asset_id": "harness:demo",
+        "kind": "harness",
+        "path": str(harness),
+        "owner": "repository",
+        "package_name": "demo",
+        "resolved_path": str(harness.resolve()),
+        "setup_path": str(harness / "setup.py"),
+        "content_hash": "fixture-hash",
+    }
+
+    asset = HarnessAsset.from_dict(legacy)
+    record = asset.to_dict()
+
+    assert asset.resolved_root == legacy["resolved_path"]
+    assert asset.source_root == str(tmp_path)
+    assert record["resolved_path"] == legacy["resolved_path"]
+    assert record["resolved_root"] == legacy["resolved_path"]
+    assert tuple(record) == (
+        "asset_id",
+        "kind",
+        "logical_id",
+        "owner",
+        "path",
+        "editable",
+        "package_name",
+        "resolved_root",
+        "resolved_path",
+        "source_root",
+        "setup_path",
+        "content_hash",
+        "distribution_name",
+        "declared_version",
+        "python_requires",
+        "entry_point",
+        "dependencies",
+        "test_files",
+        "canonical_skill",
+        "packaged_skill",
+        "backend_type",
+        "package_candidates",
+        "setup_errors",
+        "is_symlink",
+        "broken_symlink",
+    )
     assert HarnessAsset.from_dict(record) == asset
 
 

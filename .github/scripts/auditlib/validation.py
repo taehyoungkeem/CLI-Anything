@@ -1418,13 +1418,22 @@ def _click_groups_result(
 def _has_json_output_path(package_root: Path | None) -> bool:
     if package_root is None:
         return False
+    serializers = {
+        "json.dump",
+        "json.dumps",
+        "orjson.dumps",
+        "simplejson.dump",
+        "simplejson.dumps",
+        "ujson.dump",
+        "ujson.dumps",
+    }
     for path in _production_python_paths(package_root):
         tree = _parse_python(_read_text(path))
         if tree is None:
             continue
+        imports = _import_bindings(tree)
         for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
-            name = _call_name(call.func)
-            if name in {"json.dump", "json.dumps"} or name.endswith(".json"):
+            if _resolved_expression_name(call.func, imports) in serializers:
                 return True
     return False
 
@@ -1609,33 +1618,21 @@ def _unsafe_xml_findings(
     asset: HarnessAsset, parsed: list[tuple[Path, ast.Module]]
 ) -> list[str]:
     findings: list[str] = []
-    unsafe_modules = (
-        "xml.etree.ElementTree",
-        "xml.dom.minidom",
-        "xml.sax",
-        "lxml.etree",
-    )
-    parse_calls = {"parse", "fromstring", "parseString", "XML", "XMLParser"}
+    unsafe_calls = {
+        f"{module}.{call}"
+        for module in (
+            "lxml.etree",
+            "xml.dom.minidom",
+            "xml.etree.ElementTree",
+            "xml.sax",
+        )
+        for call in ("parse", "fromstring", "parseString", "XML", "XMLParser")
+    }
     for path, tree in parsed:
-        aliases: set[str] = set()
-        direct: set[str] = set()
-        for node in tree.body:
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name.startswith(unsafe_modules):
-                        aliases.add(alias.asname or alias.name.split(".")[0])
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                if node.module.startswith(unsafe_modules):
-                    for alias in node.names:
-                        direct.add(alias.asname or alias.name)
-                elif node.module in {"xml.etree", "xml.dom"}:
-                    for alias in node.names:
-                        aliases.add(alias.asname or alias.name)
+        imports = _import_bindings(tree)
         for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
-            name = _call_name(call.func)
-            terminal = name.split(".")[-1]
-            prefix = name.split(".")[0]
-            if terminal in parse_calls and (prefix in aliases or terminal in direct):
+            name = _resolved_expression_name(call.func, imports)
+            if name in unsafe_calls:
                 findings.append(
                     f"{_relative_harness_path(asset, path)}:{call.lineno} "
                     f"unsafe XML parser call {name}"
@@ -1647,12 +1644,20 @@ def _shell_execution_findings(
     asset: HarnessAsset, parsed: list[tuple[Path, ast.Module]]
 ) -> list[str]:
     findings: list[str] = []
+    subprocess_calls = {
+        "subprocess.Popen",
+        "subprocess.call",
+        "subprocess.check_call",
+        "subprocess.check_output",
+        "subprocess.run",
+    }
     for path, tree in parsed:
+        imports = _import_bindings(tree)
         for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
-            name = _call_name(call.func)
+            name = _resolved_expression_name(call.func, imports)
             unsafe = name in {"os.system", "os.popen"}
-            if name.split(".")[-1] in {"run", "call", "check_call", "check_output", "Popen"}:
-                unsafe = unsafe or any(
+            if name in subprocess_calls:
+                unsafe = any(
                     keyword.arg == "shell"
                     and isinstance(keyword.value, ast.Constant)
                     and keyword.value.value is True
@@ -1670,11 +1675,22 @@ def _path_traversal_findings(
     asset: HarnessAsset, parsed: list[tuple[Path, ast.Module]]
 ) -> list[str]:
     findings: list[str] = []
+    unsafe_extractors = {
+        "shutil.unpack_archive",
+        "tarfile.TarFile.extract",
+        "tarfile.TarFile.extractall",
+        "tarfile.open.extract",
+        "tarfile.open.extractall",
+        "zipfile.ZipFile.extract",
+        "zipfile.ZipFile.extractall",
+    }
     for path, tree in parsed:
+        imports = _import_bindings(tree)
+        bindings = {**imports, **_call_result_bindings(tree, imports)}
         for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
-            name = _call_name(call.func)
+            name = _resolved_expression_name(call.func, bindings)
             terminal = name.split(".")[-1]
-            unsafe = terminal in {"extract", "extractall"} or name == "shutil.unpack_archive"
+            unsafe = name in unsafe_extractors
             if terminal == "extractall" and any(
                 keyword.arg == "filter"
                 and isinstance(keyword.value, ast.Constant)
@@ -1711,39 +1727,54 @@ def _hardcoded_secret_findings(
     placeholders = ("example", "placeholder", "replace", "test", "your-")
     for path, tree in parsed:
         for node in ast.walk(tree):
-            if not isinstance(node, (ast.Assign, ast.AnnAssign)) or node.value is None:
-                continue
-            if not isinstance(node.value, ast.Constant) or not isinstance(node.value.value, str):
-                continue
-            value = node.value.value
-            if len(value) < 8 or any(marker in value.lower() for marker in placeholders):
-                continue
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for target in targets:
-                for name in _assigned_names(target):
-                    if secret_name.search(name) and _looks_like_secret_value(
-                        name, value
-                    ):
-                        findings.append(
-                            f"{_relative_harness_path(asset, path)}:{node.lineno} "
-                            f"hard-coded secret in {name}"
-                        )
+            candidates: list[tuple[str, str]] = []
+            if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+                if isinstance(node.value, ast.Constant) and isinstance(
+                    node.value.value, str
+                ):
+                    targets = (
+                        node.targets if isinstance(node, ast.Assign) else [node.target]
+                    )
+                    candidates.extend(
+                        (name, node.value.value)
+                        for target in targets
+                        for name in _assigned_names(target)
+                    )
+            elif isinstance(node, ast.Call):
+                candidates.extend(
+                    (keyword.arg, keyword.value.value)
+                    for keyword in node.keywords
+                    if keyword.arg is not None
+                    and isinstance(keyword.value, ast.Constant)
+                    and isinstance(keyword.value.value, str)
+                )
+            for name, value in candidates:
+                if (
+                    len(value) >= 8
+                    and not any(marker in value.lower() for marker in placeholders)
+                    and secret_name.search(name)
+                    and _looks_like_secret_value(name, value)
+                ):
+                    findings.append(
+                        f"{_relative_harness_path(asset, path)}:{node.lineno} "
+                        f"hard-coded secret in {name}"
+                    )
     return findings
 
 
 def _looks_like_secret_value(name: str, value: str) -> bool:
     normalized_name = name.upper().strip("_")
+    if re.fullmatch(r"(?:AKIA|ASIA)[A-Z0-9]{16}", value) or re.match(
+        r"(?i)^(?:sk-(?:live|prod|proj)|gh[pousr]_|github_pat_|xox[baprs]-|AIza|eyJ)",
+        value,
+    ) or "PRIVATE KEY-----" in value:
+        return True
     if normalized_name.startswith("ENV_") or normalized_name.endswith(
         ("_URL", "_URI", "_ENDPOINT", "_PATH", "_FILE", "_DIR", "_ALPHABET")
     ):
         return False
     if "COLLECTION_KEY" in normalized_name or value.startswith(("http://", "https://")):
         return False
-    if re.match(
-        r"(?i)^(?:sk-(?:live|prod|proj)|gh[pousr]_|github_pat_|xox[baprs]-|AIza|eyJ)",
-        value,
-    ) or "PRIVATE KEY-----" in value:
-        return True
     if normalized_name.endswith(("PASSWORD", "PASSWD")):
         return len(value) >= 8
     if len(value) < 20 or any(character.isspace() for character in value):
@@ -1763,23 +1794,10 @@ def _unsafe_tempfile_findings(
 ) -> list[str]:
     findings: list[str] = []
     for path, tree in parsed:
-        tempfile_aliases = {"tempfile"}
-        mktemp_aliases: set[str] = set()
-        for node in tree.body:
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name == "tempfile":
-                        tempfile_aliases.add(alias.asname or alias.name)
-            elif isinstance(node, ast.ImportFrom) and node.module == "tempfile":
-                for alias in node.names:
-                    if alias.name == "mktemp":
-                        mktemp_aliases.add(alias.asname or alias.name)
+        imports = _import_bindings(tree)
         for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
-            name = _call_name(call.func)
-            if name in mktemp_aliases or (
-                name.split(".")[-1] == "mktemp"
-                and name.split(".")[0] in tempfile_aliases
-            ):
+            name = _resolved_expression_name(call.func, imports)
+            if name == "tempfile.mktemp":
                 findings.append(
                     f"{_relative_harness_path(asset, path)}:{call.lineno} "
                     "insecure tempfile.mktemp call"
@@ -1816,6 +1834,81 @@ def _call_name(node: ast.AST) -> str:
         prefix = _call_name(node.value)
         return f"{prefix}.{node.attr}" if prefix else node.attr
     return ""
+
+
+def _import_bindings(tree: ast.Module) -> dict[str, str]:
+    """Map unambiguous local import names to their canonical objects."""
+    bindings: dict[str, str] = {}
+    ambiguous: set[str] = set()
+
+    def record(local_name: str, canonical_name: str) -> None:
+        existing = bindings.get(local_name)
+        if existing is not None and existing != canonical_name:
+            ambiguous.add(local_name)
+        else:
+            bindings[local_name] = canonical_name
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    record(alias.asname, alias.name)
+                else:
+                    root_name = alias.name.split(".", 1)[0]
+                    record(root_name, root_name)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                record(alias.asname or alias.name, f"{node.module}.{alias.name}")
+
+    for local_name in ambiguous:
+        bindings.pop(local_name, None)
+    return bindings
+
+
+def _resolved_expression_name(node: ast.AST, bindings: Mapping[str, str]) -> str:
+    """Resolve an imported alias or a call result to a canonical dotted name."""
+    if isinstance(node, ast.Name):
+        return bindings.get(node.id, node.id)
+    if isinstance(node, ast.Attribute):
+        prefix = _resolved_expression_name(node.value, bindings)
+        return f"{prefix}.{node.attr}" if prefix else node.attr
+    if isinstance(node, ast.Call):
+        return _resolved_expression_name(node.func, bindings)
+    return ""
+
+
+def _call_result_bindings(
+    tree: ast.Module, imports: Mapping[str, str]
+) -> dict[str, str]:
+    """Track names bound directly to imported constructor/call results."""
+    bindings: dict[str, str] = {}
+    for node in ast.walk(tree):
+        call: ast.Call | None = None
+        targets: list[ast.expr] = []
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            call = node.value
+            targets = list(node.targets)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.value, ast.Call):
+            call = node.value
+            targets = [node.target]
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if isinstance(item.context_expr, ast.Call) and item.optional_vars:
+                    canonical = _resolved_expression_name(
+                        item.context_expr.func, imports
+                    )
+                    for name in _assigned_names(item.optional_vars):
+                        bindings[name] = canonical
+            continue
+        if call is None:
+            continue
+        canonical = _resolved_expression_name(call.func, imports)
+        for target in targets:
+            for name in _assigned_names(target):
+                bindings[name] = canonical
+    return bindings
 
 
 def _click_imports(tree: ast.Module) -> tuple[set[str], dict[str, str]]:

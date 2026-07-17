@@ -734,6 +734,63 @@ def cli():
     assert by_id["default-repl"].status is Status.FAIL
 
 
+def test_response_json_parsing_is_not_json_output_evidence(tmp_path):
+    source = """\
+import click
+import requests
+
+@click.group()
+@click.option("--json", "use_json", is_flag=True)
+def cli(use_json):
+    response = requests.get("https://example.invalid/data")
+    return response.json()
+"""
+    asset, _ = _harness(tmp_path, source, readme="API client with JSON output.\n")
+
+    result = _check(
+        validate_harness(asset, infer_harness_capabilities(asset)),
+        "json-output",
+    )
+
+    assert result.status is Status.FAIL
+
+
+@pytest.mark.parametrize(
+    "serialization",
+    [
+        "import json as json_codec\njson_codec.dumps({'ok': True})\n",
+        "from json import dump as write_json\nwrite_json({'ok': True}, output)\n",
+        (
+            "import json\n"
+            "click.echo(json.dumps({'ok': True}))\n"
+        ),
+    ],
+)
+def test_json_output_accepts_stdlib_serialization_and_import_aliases(
+    tmp_path, serialization
+):
+    indented_serialization = "".join(
+        f"        {line}\n" for line in serialization.splitlines()
+    )
+    source = f"""\
+import click
+
+@click.group()
+@click.option("--json", "use_json", is_flag=True)
+def cli(use_json):
+    if use_json:
+{indented_serialization}
+"""
+    asset, _ = _harness(tmp_path, source, readme="CLI with JSON output.\n")
+
+    result = _check(
+        validate_harness(asset, infer_harness_capabilities(asset)),
+        "json-output",
+    )
+
+    assert result.status is Status.PASS
+
+
 def test_harness_tier1_emits_complete_static_check_matrix(tmp_path):
     asset, _ = _harness(tmp_path, VALID_CLI, readme=VALID_README)
 
@@ -885,6 +942,79 @@ def test_each_static_security_class_reports_ast_evidence(tmp_path, source, check
 
     assert result.status is Status.FAIL
     assert "unsafe_fixture.py" in result.message
+
+
+@pytest.mark.parametrize(
+    ("source", "check_id"),
+    [
+        (
+            "from lxml import etree\n"
+            "def load(path):\n    return etree.parse(path)\n",
+            "security-unsafe-xml",
+        ),
+        (
+            "import os as operating_system\n"
+            "def run(command):\n    return operating_system.system(command)\n",
+            "security-shell-execution",
+        ),
+        (
+            "from shutil import unpack_archive\n"
+            "def unpack(path, output):\n    return unpack_archive(path, output)\n",
+            "security-path-traversal",
+        ),
+        (
+            "AWS_ACCESS_KEY_ID = 'AKIA1234567890ABCDEF'\n",
+            "security-hardcoded-secret",
+        ),
+        (
+            "def connect(client):\n"
+            "    return client.configure(api_key='sk-live-hard-coded-value')\n",
+            "security-hardcoded-secret",
+        ),
+    ],
+)
+def test_static_security_resolves_import_aliases_and_credential_shapes(
+    tmp_path, source, check_id
+):
+    asset, package = _harness(tmp_path, VALID_CLI, readme=VALID_README)
+    _write(package / "core" / "review_fixture.py", source)
+
+    result = _check(
+        validate_harness(asset, infer_harness_capabilities(asset)),
+        check_id,
+    )
+
+    assert result.status is Status.FAIL
+    assert "review_fixture.py" in result.message
+
+
+@pytest.mark.parametrize(
+    ("source", "check_id"),
+    [
+        (
+            "def execute(client, command):\n"
+            "    return client.run(command, shell=True)\n",
+            "security-shell-execution",
+        ),
+        (
+            "def capture(series, pattern):\n"
+            "    return series.str.extract(pattern)\n",
+            "security-path-traversal",
+        ),
+    ],
+)
+def test_static_security_ignores_unrelated_same_named_methods(
+    tmp_path, source, check_id
+):
+    asset, package = _harness(tmp_path, VALID_CLI, readme=VALID_README)
+    _write(package / "core" / "safe_fixture.py", source)
+
+    result = _check(
+        validate_harness(asset, infer_harness_capabilities(asset)),
+        check_id,
+    )
+
+    assert result.status is Status.PASS
 
 
 @pytest.mark.parametrize(

@@ -106,3 +106,53 @@ Base: `3732465dfb3b71ce83cfba6ddd56513b4ebce615`
 Concerns: the real static audit intentionally remains actionable. Its nonzero
 exit is the validated fail-closed result, not a claim that every repository
 asset is currently compliant.
+
+## Review Blocker Follow-up: AST Precision, JSON Evidence, Compatibility
+
+Status: COMPLETE
+
+### Root Causes and Repairs
+
+- Security scanners previously matched lexical terminal names rather than the
+  object established by imports. A deterministic import/alias resolver now
+  canonicalizes known XML, `os`/`subprocess`, archive, and `tempfile` calls.
+  Archive handles directly bound from known constructors are tracked, while
+  unrelated calls such as `client.run(shell=True)` and
+  `series.str.extract(...)` are no longer treated as standard-library calls.
+- Hard-coded secret inspection now covers literal credential keyword arguments
+  and AWS access-key shapes in addition to assignments. Existing environment
+  identifiers, URLs, collection keys, alphabets, and ordinary placeholders
+  remain non-findings.
+- JSON output evidence now requires a recognized serializer (`json`,
+  `simplejson`, `ujson`, or `orjson`) resolved through its import alias.
+  Response/input `.json()` calls no longer qualify. This also recovered two
+  real alias-based serializers in Godot and Tigris without other status drift.
+- `HarnessAsset` accepts either `resolved_root` or the historical
+  `resolved_path`, deterministically normalizes both fields, infers the legacy
+  repository source root, serializes both path names with the new metadata,
+  and round-trips both legacy and current records.
+
+### Review TDD Evidence
+
+- RED: `12 failed, 1 passed, 89 deselected`: three JSON cases, seven security
+  cases, and two legacy `HarnessAsset` cases failed for the reviewed reasons.
+- Focused GREEN: `13 passed, 89 deselected`.
+- Complete audit suite: `175 passed in 2.85s`.
+- Aggregate audit, skill-generator, and skill-path suite:
+  `293 passed in 2.84s`.
+
+### Fresh Follow-up Verification
+
+- Real static CLI retained `221` assets and `4,186` checks with expected exit
+  `1`: `884` Tier 0 (exactly four per asset), `3,302` Tier 1,
+  `3,211 PASS`, `299 FAIL`, `659 NOT_APPLICABLE`, and `17 BLOCKED`.
+- Nonempty follow-up reports were written to
+  `/private/tmp/final-static-integrity-review.json` and
+  `/private/tmp/final-static-integrity-review.md`.
+- Python 3.10 grammar passed for 18 files; redirected `compileall`, root-skill
+  validation, and `git diff --check` all passed.
+- The follow-up remains AST/filesystem-only. No target harness code, backend,
+  application, service, network operation, or credentialed action ran.
+
+Follow-up concerns: none beyond the intentionally actionable real-tree audit
+findings documented above.
