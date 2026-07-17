@@ -854,6 +854,154 @@ def cli(use_json):
     assert result.status is Status.PASS
 
 
+def test_json_output_rejects_serialization_in_false_option_branch(tmp_path):
+    source = """\
+import click
+import json
+
+@click.group()
+@click.option("--json", "use_json", is_flag=True)
+def cli(use_json):
+    if use_json:
+        click.echo("plain text")
+    else:
+        click.echo(json.dumps({"wrong": "branch"}))
+"""
+    asset, _ = _harness(tmp_path, source, readme="CLI with optional JSON.\n")
+
+    result = _check(
+        validate_harness(asset, infer_harness_capabilities(asset)),
+        "json-output",
+    )
+
+    assert result.status is Status.FAIL
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (
+            "    if not use_json:\n"
+            "        click.echo('plain text')\n"
+            "    else:\n"
+            "        click.echo(json.dumps({'ok': True}))\n",
+            Status.PASS,
+        ),
+        (
+            "    if verbose:\n"
+            "        click.echo('verbose text')\n"
+            "    elif use_json:\n"
+            "        click.echo(json.dumps({'ok': True}))\n"
+            "    else:\n"
+            "        click.echo('plain text')\n",
+            Status.PASS,
+        ),
+        (
+            "    if not use_json:\n"
+            "        click.echo('plain text')\n"
+            "        return\n"
+            "    click.echo(json.dumps({'ok': True}))\n",
+            Status.PASS,
+        ),
+        (
+            "    if use_json:\n"
+            "        click.echo('plain text')\n"
+            "        return\n"
+            "    click.echo(json.dumps({'wrong': 'polarity'}))\n",
+            Status.FAIL,
+        ),
+        (
+            "    if use_json:\n"
+            "        click.echo('plain text')\n"
+            "    click.echo(json.dumps({'wrong': 'unconditional'}))\n",
+            Status.FAIL,
+        ),
+    ],
+)
+def test_json_output_tracks_negation_elif_and_early_return_polarity(
+    tmp_path, body, expected
+):
+    source = f"""\
+import click
+import json
+
+@click.group()
+@click.option("--json", "use_json", is_flag=True)
+def cli(use_json, verbose=False):
+{body}
+"""
+    asset, _ = _harness(tmp_path, source, readme="CLI with optional JSON.\n")
+
+    result = _check(
+        validate_harness(asset, infer_harness_capabilities(asset)),
+        "json-output",
+    )
+
+    assert result.status is expected
+
+
+@pytest.mark.parametrize(
+    "callback",
+    [
+        (
+            "@click.group()\n"
+            "@click.option('--json', 'use_json', is_flag=True)\n"
+            "def cli(use_json):\n"
+            "    if use_json:\n"
+            "        return json.dumps({'not': 'emitted'})\n"
+            "    click.echo('plain text')\n"
+        ),
+        (
+            "def format_result(payload, as_json):\n"
+            "    if as_json:\n"
+            "        return json.dumps(payload)\n"
+            "    return str(payload)\n\n"
+            "@click.group()\n"
+            "@click.option('--json', 'use_json', is_flag=True)\n"
+            "def cli(use_json):\n"
+            "    format_result({'ok': True}, use_json)\n"
+        ),
+    ],
+)
+def test_json_output_rejects_serialized_return_without_output_sink(
+    tmp_path, callback
+):
+    source = f"import click\nimport json\n\n{callback}"
+    asset, _ = _harness(tmp_path, source, readme="CLI with optional JSON.\n")
+
+    result = _check(
+        validate_harness(asset, infer_harness_capabilities(asset)),
+        "json-output",
+    )
+
+    assert result.status is Status.FAIL
+
+
+def test_json_output_accepts_helper_return_consumed_by_output_sink(tmp_path):
+    source = """\
+import click
+import json
+
+def format_result(payload, as_json):
+    if as_json:
+        return json.dumps(payload)
+    return str(payload)
+
+@click.group()
+@click.option("--json", "use_json", is_flag=True)
+def cli(use_json):
+    click.echo(format_result({"ok": True}, use_json))
+"""
+    asset, _ = _harness(tmp_path, source, readme="CLI with JSON output.\n")
+
+    result = _check(
+        validate_harness(asset, infer_harness_capabilities(asset)),
+        "json-output",
+    )
+
+    assert result.status is Status.PASS
+
+
 def test_harness_tier1_emits_complete_static_check_matrix(tmp_path):
     asset, _ = _harness(tmp_path, VALID_CLI, readme=VALID_README)
 

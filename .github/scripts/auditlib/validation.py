@@ -1469,10 +1469,6 @@ def _tree_has_structural_json_output(tree: ast.Module) -> bool:
         for name in sorted(controlled):
             function = definitions[name]
             control_names = _controlled_local_names(function, controlled[name])
-            if _function_has_controlled_json_output(
-                function, control_names, imports
-            ):
-                return True
             for call in (
                 node
                 for node in _walk_function_body(function)
@@ -1486,6 +1482,36 @@ def _tree_has_structural_json_output(tree: ast.Module) -> bool:
                 if new_names:
                     controlled.setdefault(helper.name, set()).update(new_names)
                     changed = True
+
+    control_names_by_function = {
+        name: _controlled_local_names(definitions[name], parameters)
+        for name, parameters in controlled.items()
+    }
+    returning_helpers: set[str] = set()
+    for name in sorted(controlled):
+        emits, returns_json = _function_json_flow(
+            definitions[name],
+            control_names_by_function[name],
+            imports,
+            definitions,
+            set(),
+        )
+        if emits:
+            return True
+        if returns_json:
+            returning_helpers.add(name)
+
+    if returning_helpers:
+        for name in sorted(controlled):
+            emits, _returns_json = _function_json_flow(
+                definitions[name],
+                control_names_by_function[name],
+                imports,
+                definitions,
+                returning_helpers,
+            )
+            if emits:
+                return True
     return False
 
 
@@ -1611,65 +1637,212 @@ def _propagated_parameters(
     return propagated
 
 
-def _function_has_controlled_json_output(
+def _function_json_flow(
     function: ast.FunctionDef | ast.AsyncFunctionDef,
     controlled: set[str],
     imports: Mapping[str, str],
-) -> bool:
-    for node in _walk_function_body(function):
-        if not isinstance(node, ast.If) or not _references_names(
-            node.test, controlled
-        ):
-            continue
-        if _statements_have_json_output((*node.body, *node.orelse), imports):
-            return True
-    return False
+    definitions: Mapping[str, ast.FunctionDef | ast.AsyncFunctionDef],
+    returning_helpers: set[str],
+) -> tuple[bool, bool]:
+    emits, returns_json, _states = _analyze_json_statements(
+        function.body,
+        [(frozenset({False, True}), frozenset())],
+        controlled,
+        imports,
+        definitions,
+        returning_helpers,
+    )
+    return emits, returns_json
 
 
-def _statements_have_json_output(
-    statements: Iterable[ast.stmt], imports: Mapping[str, str]
-) -> bool:
-    nodes = [node for statement in statements for node in ast.walk(statement)]
-    serialized_names: set[str] = set()
-    changed = True
-    while changed:
-        changed = False
-        for node in nodes:
-            if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+def _analyze_json_statements(
+    statements: Iterable[ast.stmt],
+    states: list[tuple[frozenset[bool], frozenset[str]]],
+    controlled: set[str],
+    imports: Mapping[str, str],
+    definitions: Mapping[str, ast.FunctionDef | ast.AsyncFunctionDef],
+    returning_helpers: set[str],
+) -> tuple[bool, bool, list[tuple[frozenset[bool], frozenset[str]]]]:
+    emits = False
+    returns_json = False
+    current_states = states
+    for statement in statements:
+        reachable_truths = frozenset(
+            truth
+            for truths, _serialized in current_states
+            for truth in truths
+        )
+        exclusively_true = reachable_truths == frozenset({True})
+        next_states: list[tuple[frozenset[bool], frozenset[str]]] = []
+        for truths, serialized in current_states:
+            if isinstance(statement, ast.If):
+                polarity = _json_condition_polarity(statement.test, controlled)
+                true_truths = _refine_json_truths(truths, polarity, branch=True)
+                false_truths = _refine_json_truths(truths, polarity, branch=False)
+                if true_truths:
+                    body_emits, body_returns, body_states = _analyze_json_statements(
+                        statement.body,
+                        [(true_truths, serialized)],
+                        controlled,
+                        imports,
+                        definitions,
+                        returning_helpers,
+                    )
+                    emits = emits or body_emits
+                    returns_json = returns_json or body_returns
+                    next_states.extend(body_states)
+                if false_truths:
+                    else_emits, else_returns, else_states = _analyze_json_statements(
+                        statement.orelse,
+                        [(false_truths, serialized)],
+                        controlled,
+                        imports,
+                        definitions,
+                        returning_helpers,
+                    )
+                    emits = emits or else_emits
+                    returns_json = returns_json or else_returns
+                    next_states.extend(else_states)
                 continue
-            value = node.value
-            if value is None or not (
-                _contains_json_serializer(value, imports)
-                or _references_names(value, serialized_names)
-            ):
-                continue
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            assigned = {
-                name
-                for target in targets
-                for name in _assigned_names(target)
-            }
-            if not assigned <= serialized_names:
-                serialized_names.update(assigned)
-                changed = True
 
-    for node in nodes:
-        if isinstance(node, ast.Return) and node.value is not None:
-            if _contains_json_serializer(
-                node.value, imports
-            ) or _references_names(node.value, serialized_names):
-                return True
-        if not isinstance(node, ast.Call):
-            continue
-        call_name = _resolved_expression_name(node.func, imports)
+            direct_emission = _node_has_direct_json_emission(
+                statement, imports, serialized
+            )
+            helper_emission = _node_has_sunk_helper_return(
+                statement,
+                imports,
+                controlled,
+                definitions,
+                returning_helpers,
+            )
+            if exclusively_true and direct_emission:
+                emits = True
+            if True in reachable_truths and helper_emission:
+                emits = True
+
+            if isinstance(statement, ast.Return):
+                if (
+                    exclusively_true
+                    and statement.value is not None
+                    and (
+                        _contains_json_serializer(statement.value, imports)
+                        or _references_names(statement.value, set(serialized))
+                    )
+                ):
+                    returns_json = True
+                continue
+            if isinstance(statement, ast.Raise):
+                continue
+
+            assigned_names: set[str] = set()
+            value: ast.AST | None = None
+            if isinstance(statement, ast.Assign):
+                assigned_names = {
+                    name
+                    for target in statement.targets
+                    for name in _assigned_names(target)
+                }
+                value = statement.value
+            elif isinstance(statement, ast.AnnAssign):
+                assigned_names = _assigned_names(statement.target)
+                value = statement.value
+            updated_serialized = set(serialized)
+            if assigned_names:
+                updated_serialized.difference_update(assigned_names)
+                if value is not None and (
+                    _contains_json_serializer(value, imports)
+                    or _references_names(value, set(serialized))
+                ):
+                    updated_serialized.update(assigned_names)
+            next_states.append((truths, frozenset(updated_serialized)))
+        current_states = list(dict.fromkeys(next_states))
+        if not current_states:
+            break
+    return emits, returns_json, current_states
+
+
+def _json_condition_polarity(node: ast.AST, controlled: set[str]) -> bool | None:
+    """Return the option value that makes a simple condition true."""
+    if isinstance(node, ast.Name) and node.id in controlled:
+        return True
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        nested = _json_condition_polarity(node.operand, controlled)
+        return None if nested is None else not nested
+    if not isinstance(node, ast.Compare) or len(node.ops) != 1:
+        return None
+    if len(node.comparators) != 1:
+        return None
+    left = node.left
+    right = node.comparators[0]
+    option_on_left = isinstance(left, ast.Name) and left.id in controlled
+    option_on_right = isinstance(right, ast.Name) and right.id in controlled
+    constant = right if option_on_left else left if option_on_right else None
+    if not isinstance(constant, ast.Constant) or not isinstance(
+        constant.value, bool
+    ):
+        return None
+    operator = node.ops[0]
+    if isinstance(operator, (ast.Eq, ast.Is)):
+        return constant.value
+    if isinstance(operator, (ast.NotEq, ast.IsNot)):
+        return not constant.value
+    return None
+
+
+def _refine_json_truths(
+    truths: frozenset[bool], polarity: bool | None, *, branch: bool
+) -> frozenset[bool]:
+    if polarity is None:
+        return truths
+    required = polarity if branch else not polarity
+    return truths & frozenset({required})
+
+
+def _node_has_direct_json_emission(
+    node: ast.AST,
+    imports: Mapping[str, str],
+    serialized: frozenset[str],
+) -> bool:
+    for call in (
+        candidate for candidate in ast.walk(node) if isinstance(candidate, ast.Call)
+    ):
+        call_name = _resolved_expression_name(call.func, imports)
         if call_name in JSON_STREAM_SERIALIZERS:
             return True
         if call_name in JSON_OUTPUT_SINKS and any(
             _contains_json_serializer(value, imports)
-            or _references_names(value, serialized_names)
-            for value in (*node.args, *(keyword.value for keyword in node.keywords))
+            or _references_names(value, set(serialized))
+            for value in (*call.args, *(keyword.value for keyword in call.keywords))
         ):
             return True
+    return False
+
+
+def _node_has_sunk_helper_return(
+    node: ast.AST,
+    imports: Mapping[str, str],
+    controlled: set[str],
+    definitions: Mapping[str, ast.FunctionDef | ast.AsyncFunctionDef],
+    returning_helpers: set[str],
+) -> bool:
+    if not returning_helpers:
+        return False
+    for sink in (
+        candidate for candidate in ast.walk(node) if isinstance(candidate, ast.Call)
+    ):
+        if _resolved_expression_name(sink.func, imports) not in JSON_OUTPUT_SINKS:
+            continue
+        for value in (*sink.args, *(keyword.value for keyword in sink.keywords)):
+            for call in (
+                candidate
+                for candidate in ast.walk(value)
+                if isinstance(candidate, ast.Call) and isinstance(candidate.func, ast.Name)
+            ):
+                helper = definitions.get(call.func.id)
+                if helper is None or helper.name not in returning_helpers:
+                    continue
+                if _propagated_parameters(call, helper, controlled):
+                    return True
     return False
 
 
