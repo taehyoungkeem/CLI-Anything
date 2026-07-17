@@ -210,8 +210,12 @@ class _BoundedStream:
             stream.close()
 
     def render(self, secret_values: Iterable[str]) -> str:
-        text = bytes(self.data).decode("utf-8", errors="replace")
-        redacted = _redact_text(text, secret_values)
+        secrets = tuple(secret_values)
+        data = bytes(self.data)
+        if self.truncated:
+            data = _redact_incomplete_secret_suffix(data, secrets)
+        text = data.decode("utf-8", errors="replace")
+        redacted = _redact_text(text, secrets)
         if self.truncated:
             return _with_truncation_marker(redacted)
         return _bounded_text(redacted)
@@ -269,7 +273,7 @@ def run_checked(
         for name, value in environment.items()
         if value and _SENSITIVE_NAME.search(name)
     )
-    reported_command = _redact_command(command_parts, secret_values)
+    reported_command = redact_command(command_parts, secret_values)
     blocked_message = _authorization_failure(
         command_parts,
         probe,
@@ -607,9 +611,25 @@ def _redact_text(value: str, secret_values: Iterable[str]) -> str:
     return redacted
 
 
-def _redact_command(
+def _redact_incomplete_secret_suffix(
+    value: bytes, secret_values: Iterable[str]
+) -> bytes:
+    matched_bytes = 0
+    for secret in secret_values:
+        encoded = secret.encode("utf-8")
+        for size in range(min(len(value), len(encoded) - 1), 0, -1):
+            if value.endswith(encoded[:size]):
+                matched_bytes = max(matched_bytes, size)
+                break
+    if not matched_bytes:
+        return value
+    return value[:-matched_bytes] + REDACTION_MARKER.encode("utf-8")
+
+
+def redact_command(
     command: Sequence[str], secret_values: Iterable[str]
 ) -> tuple[str, ...]:
+    """Return argv evidence with sensitive flags and exact values redacted."""
     redacted: list[str] = []
     hide_next = False
     for part in command:

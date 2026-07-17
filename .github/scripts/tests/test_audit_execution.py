@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -213,6 +214,42 @@ def test_short_secret_environment_value_is_redacted_without_a_label(monkeypatch)
     )
 
     assert result.stdout == "[REDACTED]\n"
+
+
+def test_secret_crossing_stream_cap_is_redacted_from_stdout_and_stderr(monkeypatch):
+    secret = "BOUNDARY_SECRET_VALUE_987654321_EXTRA"
+    exposed_prefix = secret[:9]
+    exposed_suffix = secret[-9:]
+    monkeypatch.setenv("AUDIT_TOKEN", secret)
+    command = [
+        sys.executable,
+        "-c",
+        (
+            "import os,sys; secret=os.environ['AUDIT_TOKEN']; "
+            "prefix='x' * (8192 - 20); "
+            "sys.stdout.write(prefix + secret); "
+            "sys.stderr.write(prefix + secret)"
+        ),
+    ]
+    probe, policy = _allowed_probe(
+        command,
+        required_environment=("AUDIT_TOKEN",),
+    )
+
+    result = run_checked(
+        command,
+        timeout=1,
+        env_allowlist=("AUDIT_TOKEN",),
+        policy=policy,
+        probe=probe,
+    )
+
+    assert result.status is Status.PASS
+    for output in (result.stdout, result.stderr):
+        assert exposed_prefix not in output
+        assert exposed_suffix not in output
+        assert secret not in output
+        assert output.endswith("[truncated]")
 
 
 def test_secret_argv_never_appears_in_json_or_markdown(monkeypatch):
@@ -459,6 +496,32 @@ def test_cli_rejects_same_resolved_output_before_writing(tmp_path):
 
     assert error.value.code == 2
     assert not destination.exists()
+
+
+def test_cli_rejects_hardlinked_outputs_before_writing(tmp_path):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    _skill(repo_root)
+    codex_home.mkdir()
+    json_out = tmp_path / "audit.json"
+    markdown_out = tmp_path / "audit.md"
+    json_out.write_text("original", encoding="utf-8")
+    os.link(json_out, markdown_out)
+
+    with pytest.raises(SystemExit) as error:
+        audit_main(
+            _cli_args(
+                repo_root,
+                codex_home,
+                "static",
+                json_out,
+                markdown_out,
+            )
+        )
+
+    assert error.value.code == 2
+    assert json_out.read_text(encoding="utf-8") == "original"
+    assert markdown_out.read_text(encoding="utf-8") == "original"
 
 
 def test_backend_cli_requires_an_explicit_selection(tmp_path):
@@ -953,6 +1016,62 @@ def test_backend_cli_blocks_unsafe_click_action_declarations(tmp_path):
     safety = next(check for check in checks if check["check_id"] == "backend-safety")
     assert safety["status"] == "BLOCKED"
     assert "unsafe action publish" in safety["message"]
+
+
+def test_backend_early_block_redacts_probe_secret_from_both_reports(
+    tmp_path, monkeypatch
+):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    harness = _harness(repo_root)
+    source = harness / "cli_anything" / "demo" / "demo_cli.py"
+    source.write_text(
+        source.read_text(encoding="utf-8")
+        + "\n@cli.command('publish')\ndef release():\n    return None\n",
+        encoding="utf-8",
+    )
+    codex_home.mkdir()
+    secret = "early-block-token-value"
+    monkeypatch.setenv("AUDIT_TOKEN", secret)
+    command = [sys.executable, "-c", "print('never')", "--token", secret]
+    policy_path = _policy_file(
+        tmp_path,
+        {
+            "harness:demo": {
+                "probe_id": "fixture-status",
+                "argv": command,
+                "read_only": True,
+                "required_executables": [sys.executable],
+                "required_environment": ["AUDIT_TOKEN"],
+            }
+        },
+    )
+    monkeypatch.setattr(audit_assets, "POLICY_PATH", policy_path)
+    json_out = tmp_path / "audit.json"
+    markdown_out = tmp_path / "audit.md"
+    args = _cli_args(
+        repo_root,
+        codex_home,
+        "backend",
+        json_out,
+        markdown_out,
+    )
+    args.extend(
+        [
+            "--select",
+            "harness:demo",
+            "--allow-unisolated-execution",
+        ]
+    )
+
+    audit_main(args)
+
+    json_report = json_out.read_text(encoding="utf-8")
+    markdown_report = markdown_out.read_text(encoding="utf-8")
+    assert secret not in json_report
+    assert secret not in markdown_report
+    assert "[REDACTED]" in json_report
+    assert "[REDACTED]" in markdown_report
 
 
 def test_installed_cli_default_policy_blocks_setup_before_spawn(tmp_path):

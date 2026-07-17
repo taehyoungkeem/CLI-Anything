@@ -26,6 +26,7 @@ from auditlib.execution import (
     ExecutionPolicy,
     ExecutionResult,
     ProbeSpec,
+    redact_command,
     run_checked,
 )
 from auditlib.models import AuditReport, CheckResult, Severity, Status
@@ -86,7 +87,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     json_out = args.json_out.expanduser().resolve()
     markdown_out = args.markdown_out.expanduser().resolve()
-    if json_out == markdown_out:
+    if _same_output_destination(json_out, markdown_out):
         parser.error("--json-out and --markdown-out resolve to the same destination")
     if args.mode == "backend" and not args.select:
         parser.error("--mode backend requires at least one --select harness:ASSET_ID")
@@ -140,6 +141,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     _write_report(json_out, render_json(report) + "\n")
     _write_report(markdown_out, render_markdown(report))
     return report.exit_code
+
+
+def _same_output_destination(json_out: Path, markdown_out: Path) -> bool:
+    if json_out == markdown_out:
+        return True
+    if not json_out.exists() or not markdown_out.exists():
+        return False
+    try:
+        return os.path.samefile(json_out, markdown_out)
+    except OSError:
+        return False
 
 
 def _load_policy(path: Path) -> Mapping[str, object]:
@@ -535,6 +547,15 @@ def _backend_checks(
         unsafe = _unsafe_source_action(source_files, unsafe_actions)
         probe, probe_error = _declared_backend_probe(asset, policy)
         context = UNISOLATED_CONTEXT if allow_unisolated else BLOCKED_CONTEXT
+        secret_values = (
+            tuple(
+                os.environ[name]
+                for name in probe.required_environment
+                if name in os.environ and SENSITIVE_ENVIRONMENT_NAME.search(name)
+            )
+            if probe is not None
+            else ()
+        )
         if unsafe is not None:
             checks.append(
                 _blocked(
@@ -543,6 +564,7 @@ def _backend_checks(
                     "backend",
                     f"backend source contains unsafe action {unsafe}; no probe executed",
                     command=probe.argv if probe is not None else (),
+                    secret_values=secret_values,
                     execution_context=context,
                 )
             )
@@ -553,6 +575,7 @@ def _backend_checks(
                     "backend",
                     "static safety preflight refused backend execution",
                     command=probe.argv if probe is not None else (),
+                    secret_values=secret_values,
                     execution_context=context,
                 )
             )
@@ -888,7 +911,7 @@ def _execution_check(
         severity,
         True,
         message,
-        command=result.command,
+        command=redact_command(result.command, ()),
         execution_context=result.execution_context,
     )
 
@@ -900,6 +923,7 @@ def _blocked(
     message: str,
     *,
     command: Sequence[str] = (),
+    secret_values: Iterable[str] = (),
     execution_context: str | None = None,
 ) -> CheckResult:
     return CheckResult(
@@ -910,7 +934,7 @@ def _blocked(
         Severity.WARNING,
         True,
         message,
-        command=command,
+        command=redact_command(command, secret_values),
         execution_context=execution_context,
     )
 
