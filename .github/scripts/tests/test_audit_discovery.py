@@ -282,6 +282,32 @@ def test_harness_asset_constructor_accepts_legacy_resolved_path(tmp_path):
     assert asset.source_root == str(tmp_path)
 
 
+def test_harness_asset_preserves_historical_positional_field_order(tmp_path):
+    harness = tmp_path / "positional-demo" / "agent-harness"
+    resolved_sentinel = str(harness.resolve())
+    setup_sentinel = str(harness / "sentinel-setup.py")
+
+    asset = HarnessAsset(
+        "harness:positional-sentinel",
+        "harness",
+        str(harness),
+        "repository",
+        "package-sentinel",
+        resolved_sentinel,
+        setup_sentinel,
+        "content-hash-sentinel",
+    )
+    record = asset.to_dict()
+
+    assert asset.package_name == "package-sentinel"
+    assert asset.resolved_path == resolved_sentinel
+    assert asset.resolved_root == resolved_sentinel
+    assert asset.setup_path == setup_sentinel
+    assert asset.content_hash == "content-hash-sentinel"
+    assert asset.source_root == str(tmp_path)
+    assert HarnessAsset.from_dict(record) == asset
+
+
 def test_legacy_harness_record_round_trips_into_deterministic_new_schema(tmp_path):
     harness = tmp_path / "demo" / "agent-harness"
     legacy = {

@@ -60,10 +60,10 @@ class HarnessAsset(Asset):
     """A discovered repository harness and its filesystem package identity."""
 
     package_name: str | None
-    setup_path: str
-    content_hash: str
-    resolved_root: str | None = None
     resolved_path: str | None = None
+    setup_path: str = ""
+    content_hash: str = ""
+    resolved_root: str | None = None
     source_root: str | None = None
     distribution_name: str | None = None
     declared_version: str | None = None

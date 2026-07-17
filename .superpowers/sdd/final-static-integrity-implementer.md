@@ -156,3 +156,53 @@ Status: COMPLETE
 
 Follow-up concerns: none beyond the intentionally actionable real-tree audit
 findings documented above.
+
+## Final Review Follow-up: Structural JSON and Positional ABI
+
+Status: COMPLETE
+
+### Repairs
+
+- JSON output is no longer inferred from a package-wide serializer call. The
+  validator identifies the parameter declared by a real Click `--json` option,
+  tracks simple local aliases and direct propagation into same-module helpers,
+  and requires a control-dependent branch whose serializer reaches a return,
+  `json.dump` stream, or recognized output sink. An unrelated serializer or a
+  discarded `json.dumps` result now fails closed.
+- Direct output supports import aliases, serialized-value assignment followed
+  by emission, nested serializer emission, and stream dumps. Helper output is
+  accepted only when the Click option value is passed into a helper parameter
+  that controls the helper's serialization-and-emission branch.
+- `HarnessAsset` restores the exact historical positional prefix after the
+  four base fields: `package_name`, `resolved_path`, `setup_path`, then
+  `content_hash`. New `resolved_root`/`source_root` keyword construction and
+  legacy/new dictionary round-trips remain supported.
+
+### RED to GREEN Evidence
+
+- RED: `3 failed, 4 passed, 99 deselected`: two JSON false-PASS fixtures
+  (unrelated helper and unemitted serialization) plus one positional sentinel
+  exposed field corruption.
+- Focused GREEN: `7 passed, 99 deselected`.
+- Complete audit suite: `179 passed in 2.85s`.
+- Aggregate audit, skill-generator, and skill-path suite:
+  `297 passed in 2.86s`.
+
+### Fresh Verification
+
+- Real static CLI: expected exit `1`, `221` assets, `4,186` checks,
+  `884` Tier 0 (exactly four per asset), and `3,302` Tier 1;
+  `3,151 PASS`, `359 FAIL`, `659 NOT_APPLICABLE`, and `17 BLOCKED`.
+- Exactly `60` real-tree status changes were conservative JSON-output
+  `PASS` to `FAIL` transitions; no non-JSON status changed. Static proof is now
+  intentionally required rather than inferred across opaque context storage.
+- Nonempty reports were written to
+  `/private/tmp/final-static-integrity-structural.json` and
+  `/private/tmp/final-static-integrity-structural.md`.
+- Python 3.10 grammar passed for 18 files; redirected `compileall`, root-skill
+  validation, and working diff checks passed.
+- No target harness code, backend, application, service, network operation, or
+  credentialed action ran.
+
+Final follow-up concerns: none beyond the intentionally stricter static JSON
+findings recorded above.

@@ -76,6 +76,23 @@ TRIGGER_DESCRIPTION_PATTERNS = (
     "when the user",
     "for tasks",
 )
+JSON_SERIALIZERS = frozenset(
+    {
+        "json.dump",
+        "json.dumps",
+        "orjson.dumps",
+        "simplejson.dump",
+        "simplejson.dumps",
+        "ujson.dump",
+        "ujson.dumps",
+    }
+)
+JSON_STREAM_SERIALIZERS = frozenset(
+    {"json.dump", "simplejson.dump", "ujson.dump"}
+)
+JSON_OUTPUT_SINKS = frozenset(
+    {"click.echo", "click.echo_via_pager", "click.secho", "print", "sys.stdout.write"}
+)
 
 
 def validate_inventory(
@@ -1418,24 +1435,259 @@ def _click_groups_result(
 def _has_json_output_path(package_root: Path | None) -> bool:
     if package_root is None:
         return False
-    serializers = {
-        "json.dump",
-        "json.dumps",
-        "orjson.dumps",
-        "simplejson.dump",
-        "simplejson.dumps",
-        "ujson.dump",
-        "ujson.dumps",
-    }
     for path in _production_python_paths(package_root):
         tree = _parse_python(_read_text(path))
-        if tree is None:
-            continue
-        imports = _import_bindings(tree)
-        for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
-            if _resolved_expression_name(call.func, imports) in serializers:
-                return True
+        if tree is not None and _tree_has_structural_json_output(tree):
+            return True
     return False
+
+
+def _tree_has_structural_json_output(tree: ast.Module) -> bool:
+    """Prove a Click JSON option reaches serialization and an output sink."""
+    imports = _import_bindings(tree)
+    click_modules, click_decorators = _click_imports(tree)
+    group_names = _click_group_names(tree, click_modules, click_decorators)
+    definitions = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    controlled: dict[str, set[str]] = {}
+    for name, function in definitions.items():
+        option_parameter = _click_json_option_parameter(
+            function,
+            click_modules,
+            click_decorators,
+            group_names,
+        )
+        if option_parameter is not None:
+            controlled[name] = {option_parameter}
+
+    changed = True
+    while changed:
+        changed = False
+        for name in sorted(controlled):
+            function = definitions[name]
+            control_names = _controlled_local_names(function, controlled[name])
+            if _function_has_controlled_json_output(
+                function, control_names, imports
+            ):
+                return True
+            for call in (
+                node
+                for node in _walk_function_body(function)
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            ):
+                helper = definitions.get(call.func.id)
+                if helper is None:
+                    continue
+                propagated = _propagated_parameters(call, helper, control_names)
+                new_names = propagated - controlled.get(helper.name, set())
+                if new_names:
+                    controlled.setdefault(helper.name, set()).update(new_names)
+                    changed = True
+    return False
+
+
+def _click_json_option_parameter(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+    module_aliases: set[str],
+    decorator_aliases: Mapping[str, str],
+    group_names: set[str],
+) -> str | None:
+    parameter_names = _function_parameter_names(function)
+    for decorator in function.decorator_list:
+        if not isinstance(decorator, ast.Call):
+            continue
+        if _click_decorator_kind(
+            decorator.func,
+            module_aliases,
+            decorator_aliases,
+            group_names,
+        ) != "option" or "--json" not in _option_declarations(decorator):
+            continue
+        declarations: list[str] = []
+        for argument in decorator.args:
+            try:
+                value = ast.literal_eval(argument)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(value, str):
+                declarations.append(value)
+        explicit_names = [name for name in declarations if not name.startswith("-")]
+        parameter = (
+            explicit_names[-1]
+            if explicit_names
+            else "json"
+        ).replace("-", "_")
+        if parameter in parameter_names:
+            return parameter
+    return None
+
+
+def _function_parameter_names(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> set[str]:
+    arguments = function.args
+    names = {
+        argument.arg
+        for argument in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs)
+    }
+    if arguments.vararg is not None:
+        names.add(arguments.vararg.arg)
+    if arguments.kwarg is not None:
+        names.add(arguments.kwarg.arg)
+    return names
+
+
+def _walk_function_body(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> Iterable[ast.AST]:
+    """Walk a function deterministically without entering nested definitions."""
+    stack: list[ast.AST] = list(reversed(function.body))
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(
+            node,
+            (ast.AsyncFunctionDef, ast.ClassDef, ast.FunctionDef, ast.Lambda),
+        ):
+            continue
+        stack.extend(reversed(list(ast.iter_child_nodes(node))))
+
+
+def _controlled_local_names(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+    initial: set[str],
+) -> set[str]:
+    controlled = set(initial)
+    nodes = list(_walk_function_body(function))
+    changed = True
+    while changed:
+        changed = False
+        for node in nodes:
+            targets: list[ast.expr] = []
+            value: ast.AST | None = None
+            if isinstance(node, ast.Assign):
+                targets = list(node.targets)
+                value = node.value
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                targets = [node.target]
+                value = node.value
+            elif isinstance(node, ast.NamedExpr):
+                targets = [node.target]
+                value = node.value
+            if value is None or not _references_names(value, controlled):
+                continue
+            assigned = {
+                name
+                for target in targets
+                for name in _assigned_names(target)
+            }
+            if not assigned <= controlled:
+                controlled.update(assigned)
+                changed = True
+    return controlled
+
+
+def _propagated_parameters(
+    call: ast.Call,
+    helper: ast.FunctionDef | ast.AsyncFunctionDef,
+    controlled: set[str],
+) -> set[str]:
+    positional = [*helper.args.posonlyargs, *helper.args.args]
+    propagated = {
+        positional[index].arg
+        for index, argument in enumerate(call.args[: len(positional)])
+        if _references_names(argument, controlled)
+    }
+    helper_parameters = _function_parameter_names(helper)
+    propagated.update(
+        keyword.arg
+        for keyword in call.keywords
+        if keyword.arg in helper_parameters
+        and _references_names(keyword.value, controlled)
+    )
+    return propagated
+
+
+def _function_has_controlled_json_output(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+    controlled: set[str],
+    imports: Mapping[str, str],
+) -> bool:
+    for node in _walk_function_body(function):
+        if not isinstance(node, ast.If) or not _references_names(
+            node.test, controlled
+        ):
+            continue
+        if _statements_have_json_output((*node.body, *node.orelse), imports):
+            return True
+    return False
+
+
+def _statements_have_json_output(
+    statements: Iterable[ast.stmt], imports: Mapping[str, str]
+) -> bool:
+    nodes = [node for statement in statements for node in ast.walk(statement)]
+    serialized_names: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for node in nodes:
+            if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+                continue
+            value = node.value
+            if value is None or not (
+                _contains_json_serializer(value, imports)
+                or _references_names(value, serialized_names)
+            ):
+                continue
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            assigned = {
+                name
+                for target in targets
+                for name in _assigned_names(target)
+            }
+            if not assigned <= serialized_names:
+                serialized_names.update(assigned)
+                changed = True
+
+    for node in nodes:
+        if isinstance(node, ast.Return) and node.value is not None:
+            if _contains_json_serializer(
+                node.value, imports
+            ) or _references_names(node.value, serialized_names):
+                return True
+        if not isinstance(node, ast.Call):
+            continue
+        call_name = _resolved_expression_name(node.func, imports)
+        if call_name in JSON_STREAM_SERIALIZERS:
+            return True
+        if call_name in JSON_OUTPUT_SINKS and any(
+            _contains_json_serializer(value, imports)
+            or _references_names(value, serialized_names)
+            for value in (*node.args, *(keyword.value for keyword in node.keywords))
+        ):
+            return True
+    return False
+
+
+def _contains_json_serializer(
+    node: ast.AST, imports: Mapping[str, str]
+) -> bool:
+    return any(
+        isinstance(candidate, ast.Call)
+        and _resolved_expression_name(candidate.func, imports) in JSON_SERIALIZERS
+        for candidate in ast.walk(node)
+    )
+
+
+def _references_names(node: ast.AST, names: set[str]) -> bool:
+    return bool(names) and any(
+        isinstance(candidate, ast.Name) and candidate.id in names
+        for candidate in ast.walk(node)
+    )
 
 
 def _session_locking_result(

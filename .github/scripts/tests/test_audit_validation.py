@@ -758,7 +758,11 @@ def cli(use_json):
 @pytest.mark.parametrize(
     "serialization",
     [
-        "import json as json_codec\njson_codec.dumps({'ok': True})\n",
+        (
+            "import json as json_codec\n"
+            "rendered = json_codec.dumps({'ok': True})\n"
+            "click.echo(rendered)\n"
+        ),
         "from json import dump as write_json\nwrite_json({'ok': True}, output)\n",
         (
             "import json\n"
@@ -780,6 +784,65 @@ import click
 def cli(use_json):
     if use_json:
 {indented_serialization}
+"""
+    asset, _ = _harness(tmp_path, source, readme="CLI with JSON output.\n")
+
+    result = _check(
+        validate_harness(asset, infer_harness_capabilities(asset)),
+        "json-output",
+    )
+
+    assert result.status is Status.PASS
+
+
+@pytest.mark.parametrize(
+    "json_code",
+    [
+        "def debug_payload(payload):\n    return json.dumps(payload)\n",
+        (
+            "def cli_only_serializer(use_json):\n"
+            "    if use_json:\n        json.dumps({'ok': True})\n"
+        ),
+    ],
+)
+def test_json_output_rejects_unrelated_or_unemitted_serializers(
+    tmp_path, json_code
+):
+    source = f"""\
+import click
+import json
+
+{json_code}
+@click.group()
+@click.option("--json", "use_json", is_flag=True)
+def cli(use_json):
+    click.echo("plain text")
+"""
+    asset, _ = _harness(tmp_path, source, readme="CLI with optional JSON.\n")
+
+    result = _check(
+        validate_harness(asset, infer_harness_capabilities(asset)),
+        "json-output",
+    )
+
+    assert result.status is Status.FAIL
+
+
+def test_json_output_accepts_option_propagated_to_output_helper(tmp_path):
+    source = """\
+import click
+from json import dumps as encode_json
+
+def emit_result(payload, as_json):
+    if as_json:
+        click.echo(encode_json(payload))
+    else:
+        click.echo(str(payload))
+
+@click.group()
+@click.option("--json", "use_json", is_flag=True)
+def cli(use_json):
+    emit_result({"ok": True}, use_json)
 """
     asset, _ = _harness(tmp_path, source, readme="CLI with JSON output.\n")
 
