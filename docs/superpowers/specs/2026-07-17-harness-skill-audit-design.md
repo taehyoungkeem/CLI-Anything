@@ -13,7 +13,7 @@ The audit covers two inventories:
 1. **Active Codex skills**: personal and system skills under `~/.codex/skills`, plus skills exposed by installed plugin bundles under `~/.codex/plugins/cache`.
 2. **CLI-Anything sources**: every `*/agent-harness/setup.py` harness and every canonical `skills/*/SKILL.md` in this repository.
 
-The initial inventory found 84 active skill files, approximately 70 harnesses, and approximately 70 canonical CLI-Anything skills. Counts are discovered at runtime and are not hard-coded acceptance targets.
+The initial inventory found 84 active skill files, 67 local harness setup trees, 68 harness-local skill sources, and 70 canonical repo-root CLI-Anything skills. Counts are discovered at runtime and are not hard-coded acceptance targets.
 
 ## Ownership and Write Boundaries
 
@@ -50,6 +50,14 @@ Each discovered item receives a stable ID and an ownership class: `personal`, `s
 ### 2. Validation Layer
 
 Run validations in increasing-cost tiers.
+
+Validation is profile-aware:
+
+- `agent-skills-standard` enforces the published Agent Skills fields and naming rules.
+- `openai-codex` records the result from the installed OpenAI quick validator and Codex-facing metadata checks.
+- `provider-extension` recognizes fields supplied by an installed plugin runtime, such as invocation controls or argument hints, without presenting them as portable Agent Skills fields.
+
+An item can therefore be valid for its owning runtime while non-portable under the standard profile. A provider-only field in a managed cache is reported as a compatibility warning or update blocker, not automatically rewritten or mislabeled as a broken runtime skill.
 
 #### Tier 0: Inventory integrity
 
