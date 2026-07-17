@@ -14,7 +14,7 @@ setup(
     python_requires=">=3.10",
     packages=find_namespace_packages(include=["cli_anything.*"]),
     package_data={
-        "cli_anything.cloudcompare": ["skills/*.md"],
+        "cli_anything.cloudcompare": ["skills/*.md", "skills/references/*.md"],
     },
     install_requires=[
         "click>=8.0.0",

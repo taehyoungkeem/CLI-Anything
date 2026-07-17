@@ -1,18 +1,12 @@
 ---
 name: "cli-anything-renderdoc"
 description: CLI harness for RenderDoc graphics debugger capture analysis
-version: 0.1.0
-command: cli-anything-renderdoc
-install: pip install cli-anything-renderdoc
-requires:
-  - renderdoc (Python bindings from RenderDoc installation)
-  - click>=8.0
-  - prompt-toolkit>=3.0
-categories:
-  - graphics
-  - debugging
-  - gpu
-  - rendering
+compatibility: Requires RenderDoc Python bindings, Click 8.0 or newer, and prompt-toolkit 3.0 or newer.
+metadata:
+  version: "0.1.0"
+  command: "cli-anything-renderdoc"
+  install: "pip install cli-anything-renderdoc"
+  categories: "graphics, debugging, gpu, rendering"
 ---
 
 # RenderDoc CLI Skill

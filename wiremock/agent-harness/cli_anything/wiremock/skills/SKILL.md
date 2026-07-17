@@ -1,8 +1,9 @@
 ---
 name: cli-anything-wiremock
 description: Python CLI harness for WireMock HTTP mock server administration
-version: 0.1.0
-entrypoint: cli-anything-wiremock
+metadata:
+  version: "0.1.0"
+  entrypoint: "cli-anything-wiremock"
 ---
 
 ## Overview

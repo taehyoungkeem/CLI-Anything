@@ -28,6 +28,9 @@ setup(
         ],
     },
     packages=find_namespace_packages(include=["cli_anything.*"]),
+    package_data={
+        "cli_anything.jumpserver": ["skills/*.md", "skills/references/*.md"],
+    },
     entry_points={
         "console_scripts": [
             "cli-anything-jumpserver=cli_anything.jumpserver.jumpserver_cli:cli_main",

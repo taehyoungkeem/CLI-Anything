@@ -1,17 +1,12 @@
 ---
 name: "cli-anything-nsight-graphics"
 description: Windows-first CLI harness for Nsight Graphics capture, GPU Trace summary, and ngfx-replay analysis
-version: 0.2.0
-command: cli-anything-nsight-graphics
-install: pip install cli-anything-nsight-graphics
-requires:
-  - NVIDIA Nsight Graphics installation
-  - Windows host recommended
-categories:
-  - graphics
-  - debugging
-  - gpu
-  - profiling
+compatibility: Requires NVIDIA Nsight Graphics; a Windows host is recommended.
+metadata:
+  version: "0.2.0"
+  command: "cli-anything-nsight-graphics"
+  install: "pip install cli-anything-nsight-graphics"
+  categories: "graphics, debugging, gpu, profiling"
 ---
 
 # Nsight Graphics CLI Skill

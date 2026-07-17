@@ -1,0 +1,518 @@
+from __future__ import annotations
+
+import ast
+import importlib.util
+import re
+from pathlib import Path
+from types import ModuleType
+from urllib.parse import unquote, urlsplit
+
+from auditlib.discovery import SkillAsset, hash_tree
+from auditlib.models import Status
+from auditlib.validation import validate_skill
+
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
+SCRIPTS_DIR = REPOSITORY_ROOT / ".github" / "scripts"
+ROOT_SKILLS_DIR = REPOSITORY_ROOT / "skills"
+POLICY = {"provider_extensions": {}}
+MARKDOWN_LINK = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+RESOURCE_DIRECTORIES = frozenset({"assets", "references", "scripts"})
+RESOURCE_CODE_SPAN = re.compile(
+    r"`((?:" + "|".join(sorted(RESOURCE_DIRECTORIES)) + r")/[^`\s]+)`"
+)
+# These upstream UniMol links point outside its portable root-skill package.
+# Migrating that external layout is outside Task 8; keep this list closed.
+NONBUNDLED_LINK_EXCEPTIONS = frozenset(
+    {
+        ("cli-anything-unimol-tools", "../UNIMOL_TOOLS.md"),
+        ("cli-anything-unimol-tools", "../docs/guides/02-QUICK-START.md"),
+        ("cli-anything-unimol-tools", "../docs/README.md"),
+    }
+)
+
+
+def _load_script(name: str) -> ModuleType:
+    path = SCRIPTS_DIR / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"test_{name}", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _write(path: Path, content: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+def _root_skill_asset(skill_dir: Path) -> SkillAsset:
+    return SkillAsset(
+        asset_id=f"skill:{skill_dir.name}",
+        kind="skill",
+        path=str(skill_dir),
+        owner="repository",
+        required_profile="agent-skills-standard",
+        resolved_path=str(skill_dir.resolve()),
+        source_root=str(ROOT_SKILLS_DIR),
+        is_symlink=False,
+        broken_symlink=False,
+        content_hash=hash_tree(skill_dir),
+    )
+
+
+def _standard_failure(skill_dir: Path) -> str | None:
+    result = next(
+        result
+        for result in validate_skill(_root_skill_asset(skill_dir), POLICY)
+        if result.check_id == "skill-frontmatter"
+        and result.profile == "agent-skills-standard"
+    )
+    if result.status is Status.PASS:
+        return None
+    return f"{skill_dir.name}: {result.message}"
+
+
+def _relative_markdown_targets(skill_file: Path) -> list[Path]:
+    content = skill_file.read_text(encoding="utf-8")
+    targets: list[Path] = []
+    seen: set[Path] = set()
+    raw_targets = MARKDOWN_LINK.findall(content) + RESOURCE_CODE_SPAN.findall(content)
+    for raw_target in raw_targets:
+        target = raw_target.strip()
+        if target.startswith("<") and target.endswith(">"):
+            target = target[1:-1]
+        target = target.split(maxsplit=1)[0]
+        parsed = urlsplit(target)
+        if (
+            parsed.scheme
+            or parsed.netloc
+            or not parsed.path
+            or parsed.path.startswith("/")
+        ):
+            continue
+        exception = (skill_file.parent.name, parsed.path)
+        if exception in NONBUNDLED_LINK_EXCEPTIONS:
+            continue
+        resolved_target = skill_file.parent / unquote(parsed.path)
+        if resolved_target not in seen:
+            targets.append(resolved_target)
+            seen.add(resolved_target)
+    return targets
+
+
+def _fixture_source(repo_root: Path) -> Path:
+    skill_dir = (
+        repo_root
+        / "demo"
+        / "agent-harness"
+        / "cli_anything"
+        / "demo"
+        / "skills"
+    )
+    _write(
+        skill_dir / "SKILL.md",
+        "---\n"
+        "name: demo\n"
+        "description: Use when planning safe demo commands.\n"
+        "---\n\n"
+        "# Demo\n\n"
+        "Read [the command reference](references/commands.md).\n",
+    )
+    _write(skill_dir / "references" / "commands.md", "# Commands\n\nSource v1.\n")
+    _write(skill_dir / "scripts" / "inspect.py", "print('inspect')\n")
+    (skill_dir / "assets").mkdir(parents=True)
+    (skill_dir / "assets" / "fixture.bin").write_bytes(b"\x00source-v1\xff")
+    _write(skill_dir / "notes.md", "not a packaged resource\n")
+    return skill_dir
+
+
+def _configure_sync(module: ModuleType, repo_root: Path) -> None:
+    module.REPO_ROOT = repo_root
+    module.ROOT_SKILLS_DIR = repo_root / "skills"
+
+
+def _configure_validation(module: ModuleType, repo_root: Path) -> None:
+    module.REPO_ROOT = repo_root
+    fixture_script = repo_root / ".github" / "scripts" / "sync_root_skills.py"
+    _write(
+        fixture_script,
+        (SCRIPTS_DIR / "sync_root_skills.py").read_text(encoding="utf-8"),
+    )
+
+
+def test_all_root_skills_pass_agent_skills_standard():
+    failures = [
+        failure
+        for skill_dir in sorted(ROOT_SKILLS_DIR.iterdir())
+        if skill_dir.is_dir()
+        for failure in [_standard_failure(skill_dir)]
+        if failure is not None
+    ]
+
+    assert failures == [], "\n" + "\n".join(failures)
+
+
+def test_all_root_skills_meet_progressive_disclosure_limit():
+    oversized = []
+    for skill_file in sorted(ROOT_SKILLS_DIR.glob("*/SKILL.md")):
+        line_count = len(skill_file.read_text(encoding="utf-8").splitlines())
+        if line_count > 500:
+            oversized.append(f"{skill_file.parent.name}: {line_count} lines")
+
+    assert oversized == [], "\n" + "\n".join(oversized)
+
+
+def test_all_root_skill_markdown_resource_references_exist():
+    missing = [
+        f"{skill_file.relative_to(REPOSITORY_ROOT)}"
+        f" -> {target.relative_to(REPOSITORY_ROOT)}"
+        for skill_file in sorted(ROOT_SKILLS_DIR.glob("*/SKILL.md"))
+        for target in _relative_markdown_targets(skill_file)
+        if not target.exists()
+    ]
+
+    assert missing == [], "\n" + "\n".join(missing)
+
+
+def test_resource_reference_extractor_catches_missing_code_span(tmp_path):
+    skill_file = _write(
+        tmp_path / "fixture" / "SKILL.md",
+        "Read `references/missing.md` for exact commands.\n",
+    )
+
+    assert _relative_markdown_targets(skill_file) == [
+        skill_file.parent / "references" / "missing.md"
+    ]
+
+
+def test_resource_reference_extractor_catches_other_relative_markdown_links(tmp_path):
+    skill_file = _write(
+        tmp_path / "fixture" / "SKILL.md",
+        "Read [the guide](guides/missing.md).\n",
+    )
+
+    assert _relative_markdown_targets(skill_file) == [
+        skill_file.parent / "guides" / "missing.md"
+    ]
+
+
+def test_nonbundled_relative_link_exceptions_are_limited_to_unimol():
+    assert NONBUNDLED_LINK_EXCEPTIONS == frozenset(
+        {
+            ("cli-anything-unimol-tools", "../UNIMOL_TOOLS.md"),
+            ("cli-anything-unimol-tools", "../docs/guides/02-QUICK-START.md"),
+            ("cli-anything-unimol-tools", "../docs/README.md"),
+        }
+    )
+
+
+def test_jumpserver_command_reference_preserves_command_coverage():
+    skill_dir = ROOT_SKILLS_DIR / "cli-anything-jumpserver"
+    skill_text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+    reference = skill_dir / "references" / "command-reference.md"
+    required_commands = (
+        "auth login",
+        "auth logout",
+        "auth status",
+        "auth org",
+        "asset list",
+        "asset get",
+        "asset create",
+        "asset update",
+        "asset delete",
+        "asset node list",
+        "asset node create",
+        "asset node delete",
+        "asset node add-assets",
+        "asset platform list",
+        "asset gateway list",
+        "asset gateway test",
+        "asset zone list",
+        "user list",
+        "user get",
+        "user create",
+        "user update",
+        "user delete",
+        "user reset-password",
+        "user unblock",
+        "user profile",
+        "user my-assets",
+        "user group list",
+        "user group create",
+        "user group members",
+        "perm list",
+        "perm get",
+        "perm create",
+        "perm update",
+        "perm delete",
+        "perm users",
+        "perm assets",
+        "account list",
+        "account get",
+        "account create",
+        "account update",
+        "account delete",
+        "account secret view",
+        "account secret history",
+        "account template list",
+        "session list",
+        "session get",
+        "session replay",
+        "session kill",
+        "session command list",
+        "session terminal list",
+        "session terminal status",
+        "audit login",
+        "audit operate",
+        "audit ftp",
+        "audit password",
+        "audit activity",
+        "ops job-list",
+        "ops job-log",
+        "ops adhoc-list",
+        "ops playbook-list",
+        "system settings",
+        "system health",
+        "system info",
+        "label list",
+        "role list",
+        "role bindings",
+    )
+
+    assert "references/command-reference.md" in skill_text
+    assert reference.is_file()
+    reference_text = reference.read_text(encoding="utf-8")
+    missing = [
+        command
+        for command in required_commands
+        if f"`{command}`" not in reference_text
+    ]
+    assert missing == []
+
+
+def test_iterm2_resource_alias_is_explicit_and_byte_identical():
+    sync = _load_script("sync_root_skills")
+    assert sync.RESOURCE_TARGET_ALIASES == {
+        "cli-anything-iterm2-ctl": ("cli-anything-iterm2",)
+    }
+
+    source_dir = (
+        REPOSITORY_ROOT
+        / "iterm2"
+        / "agent-harness"
+        / "cli_anything"
+        / "iterm2_ctl"
+        / "skills"
+        / "references"
+    )
+    mirror_dir = ROOT_SKILLS_DIR / "cli-anything-iterm2" / "references"
+    for source in sorted(source_dir.glob("*.md")):
+        assert (mirror_dir / source.name).read_bytes() == source.read_bytes()
+
+
+def test_safari_skill_script_matches_authoritative_harness_script():
+    authoritative = (
+        REPOSITORY_ROOT
+        / "safari"
+        / "agent-harness"
+        / "scripts"
+        / "extract_tools.py"
+    )
+    packaged = (
+        REPOSITORY_ROOT
+        / "safari"
+        / "agent-harness"
+        / "cli_anything"
+        / "safari"
+        / "skills"
+        / "scripts"
+        / "extract_tools.py"
+    )
+    mirrored = ROOT_SKILLS_DIR / "cli-anything-safari" / "scripts" / "extract_tools.py"
+
+    assert packaged.read_bytes() == authoritative.read_bytes()
+    assert mirrored.read_bytes() == authoritative.read_bytes()
+
+
+def test_progressive_disclosure_references_are_packaged():
+    cases = (
+        (
+            REPOSITORY_ROOT / "firefly-iii" / "agent-harness" / "setup.py",
+            "cli_anything.firefly_iii",
+            "skills/references/*.md",
+        ),
+        (
+            REPOSITORY_ROOT / "cloudcompare" / "agent-harness" / "setup.py",
+            "cli_anything.cloudcompare",
+            "skills/references/*.md",
+        ),
+        (
+            REPOSITORY_ROOT / "jumpserver" / "agent-harness" / "setup.py",
+            "cli_anything.jumpserver",
+            "skills/references/*.md",
+        ),
+        (
+            REPOSITORY_ROOT / "safari" / "agent-harness" / "setup.py",
+            "cli_anything.safari",
+            "skills/scripts/*.py",
+        ),
+    )
+    missing = []
+    for setup_path, package_name, resource_pattern in cases:
+        tree = ast.parse(setup_path.read_text(encoding="utf-8"))
+        setup_call = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "setup"
+        )
+        package_data_node = next(
+            (
+                keyword.value
+                for keyword in setup_call.keywords
+                if keyword.arg == "package_data"
+            ),
+            None,
+        )
+        package_data = ast.literal_eval(package_data_node) if package_data_node else {}
+        if resource_pattern not in package_data.get(package_name, []):
+            missing.append(
+                f"{setup_path.relative_to(REPOSITORY_ROOT)}: "
+                f"{package_name} missing {resource_pattern}"
+            )
+
+    assert missing == [], "\n" + "\n".join(missing)
+
+
+def test_root_skill_sync_mirrors_only_packaged_resource_directories(tmp_path, capsys):
+    source_dir = _fixture_source(tmp_path)
+    sync = _load_script("sync_root_skills")
+    _configure_sync(sync, tmp_path)
+
+    assert sync.main() == 0
+
+    mirror = tmp_path / "skills" / "cli-anything-demo"
+    assert (mirror / "references" / "commands.md").read_bytes() == (
+        source_dir / "references" / "commands.md"
+    ).read_bytes()
+    assert (mirror / "scripts" / "inspect.py").read_bytes() == (
+        source_dir / "scripts" / "inspect.py"
+    ).read_bytes()
+    assert (mirror / "assets" / "fixture.bin").read_bytes() == b"\x00source-v1\xff"
+    assert not (mirror / "notes.md").exists()
+    output = capsys.readouterr().out
+    assert "create: skills/cli-anything-demo/SKILL.md" in output
+    assert "create: skills/cli-anything-demo/references/commands.md" in output
+
+    root_only = _write(mirror / "references" / "root-only.md", "preserve me\n")
+    (source_dir / "assets" / "fixture.bin").write_bytes(b"\x00source-v2\xff")
+
+    assert sync.main() == 0
+
+    assert (mirror / "assets" / "fixture.bin").read_bytes() == b"\x00source-v2\xff"
+    assert root_only.read_text(encoding="utf-8") == "preserve me\n"
+    assert (
+        "overwrite: skills/cli-anything-demo/assets/fixture.bin"
+        in capsys.readouterr().out
+    )
+
+
+def test_root_skill_validation_reports_source_newer_resource_drift(tmp_path, capsys):
+    source_dir = _fixture_source(tmp_path)
+    sync = _load_script("sync_root_skills")
+    _configure_sync(sync, tmp_path)
+    assert sync.main() == 0
+    capsys.readouterr()
+
+    _write(
+        source_dir / "references" / "commands.md",
+        "# Commands\n\nSource v1.\n\nSource-added detail.\n",
+    )
+    validation = _load_script("validate_root_skills")
+    _configure_validation(validation, tmp_path)
+
+    assert validation.main() == 1
+
+    error = capsys.readouterr().err
+    assert "stale" in error.lower()
+    assert "skills/cli-anything-demo/references/commands.md" in error
+
+
+def test_root_skill_validation_refuses_mirror_only_resource_content(tmp_path, capsys):
+    _fixture_source(tmp_path)
+    sync = _load_script("sync_root_skills")
+    _configure_sync(sync, tmp_path)
+    assert sync.main() == 0
+    capsys.readouterr()
+
+    mirror_reference = (
+        tmp_path / "skills" / "cli-anything-demo" / "references" / "commands.md"
+    )
+    _write(mirror_reference, "# Commands\n\nSource v1.\n\nMirror-only detail.\n")
+    validation = _load_script("validate_root_skills")
+    _configure_validation(validation, tmp_path)
+
+    assert validation.main() == 1
+
+    error = capsys.readouterr().err
+    assert "GENERATED file" in error
+    assert "Mirror-only detail." in error
+    assert "skills/cli-anything-demo/references/commands.md" in error
+
+
+def test_root_skill_validation_refuses_mirror_only_blank_line(tmp_path, capsys):
+    _fixture_source(tmp_path)
+    sync = _load_script("sync_root_skills")
+    _configure_sync(sync, tmp_path)
+    assert sync.main() == 0
+    capsys.readouterr()
+
+    mirror_reference = (
+        tmp_path / "skills" / "cli-anything-demo" / "references" / "commands.md"
+    )
+    mirror_reference.write_bytes(mirror_reference.read_bytes() + b"\n")
+    validation = _load_script("validate_root_skills")
+    _configure_validation(validation, tmp_path)
+
+    assert validation.main() == 1
+
+    error = capsys.readouterr().err
+    assert "<blank line>" in error
+    assert "skills/cli-anything-demo/references/commands.md" in error
+
+
+def test_root_skill_validation_preserves_eof_newline_direction():
+    validation = _load_script("validate_root_skills")
+
+    assert validation._mirror_only_content(b"alpha\n", b"alpha") == []
+    assert validation._mirror_only_content(b"alpha", b"alpha\n") != []
+
+
+def test_empty_binary_mirror_is_source_newer_not_clobber():
+    validation = _load_script("validate_root_skills")
+
+    assert validation._mirror_only_content(b"\x00source\xff", b"") == []
+
+
+def test_root_skill_validation_refuses_ambiguous_binary_resource_drift(
+    tmp_path, capsys
+):
+    _fixture_source(tmp_path)
+    sync = _load_script("sync_root_skills")
+    _configure_sync(sync, tmp_path)
+    assert sync.main() == 0
+    capsys.readouterr()
+
+    mirror_asset = tmp_path / "skills" / "cli-anything-demo" / "assets" / "fixture.bin"
+    mirror_asset.write_bytes(b"\x00mirror-v2\xff")
+    validation = _load_script("validate_root_skills")
+    _configure_validation(validation, tmp_path)
+
+    assert validation.main() == 1
+
+    error = capsys.readouterr().err
+    assert "direction is ambiguous" in error
+    assert "skills/cli-anything-demo/assets/fixture.bin" in error

@@ -1,17 +1,12 @@
 ---
 name: "cli-anything-lldb"
 description: Stateful LLDB debugging via LLDB Python API
-version: 1.0.0
-command: cli-anything-lldb
-install: pip install cli-anything-lldb
-requires:
-  - lldb (Python bindings)
-  - click>=8.0
-  - prompt-toolkit>=3.0
-categories:
-  - debugging
-  - native
-  - lldb
+compatibility: Requires LLDB Python bindings, Click 8.0 or newer, and prompt-toolkit 3.0 or newer.
+metadata:
+  version: "1.0.0"
+  command: "cli-anything-lldb"
+  install: "pip install cli-anything-lldb"
+  categories: "debugging, native, lldb"
 ---
 
 # LLDB CLI Skill

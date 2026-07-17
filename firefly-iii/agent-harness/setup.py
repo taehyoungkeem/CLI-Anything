@@ -16,7 +16,7 @@ setup(
         ],
     },
     package_data={
-        "cli_anything.firefly_iii": ["skills/*.md"],
+        "cli_anything.firefly_iii": ["skills/*.md", "skills/references/*.md"],
     },
     install_requires=[
         "click>=8.0",
