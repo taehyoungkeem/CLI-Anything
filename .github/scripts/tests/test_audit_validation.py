@@ -878,6 +878,65 @@ def cli(use_json):
 
 
 @pytest.mark.parametrize(
+    "sink",
+    [
+        "click.echo(rendered)",
+        "print(rendered)",
+        "sys.stdout.write(rendered)",
+    ],
+)
+def test_json_output_accepts_true_path_serialized_value_after_join(
+    tmp_path, sink
+):
+    source = f"""\
+import click
+import json
+import sys
+
+@click.group()
+@click.option("--json", "use_json", is_flag=True)
+def cli(use_json):
+    if use_json:
+        rendered = json.dumps({{"ok": True}})
+    else:
+        rendered = "plain text"
+    {sink}
+"""
+    asset, _ = _harness(tmp_path, source, readme="CLI with JSON output.\n")
+
+    result = _check(
+        validate_harness(asset, infer_harness_capabilities(asset)),
+        "json-output",
+    )
+
+    assert result.status is Status.PASS
+
+
+def test_json_output_rejects_false_path_serialized_value_after_join(tmp_path):
+    source = """\
+import click
+import json
+
+@click.group()
+@click.option("--json", "use_json", is_flag=True)
+def cli(use_json):
+    if use_json:
+        rendered = "plain text"
+    else:
+        rendered = json.dumps({"wrong": "branch"})
+    click.echo(rendered)
+"""
+    asset, _ = _harness(tmp_path, source, readme="CLI with optional JSON.\n")
+
+    result = _check(
+        validate_harness(asset, infer_harness_capabilities(asset)),
+        "json-output",
+    )
+
+    assert result.status is Status.FAIL
+
+
+@pytest.mark.parametrize(
     ("body", "expected"),
     [
         (
@@ -991,6 +1050,43 @@ def format_result(payload, as_json):
 @click.option("--json", "use_json", is_flag=True)
 def cli(use_json):
     click.echo(format_result({"ok": True}, use_json))
+"""
+    asset, _ = _harness(tmp_path, source, readme="CLI with JSON output.\n")
+
+    result = _check(
+        validate_harness(asset, infer_harness_capabilities(asset)),
+        "json-output",
+    )
+
+    assert result.status is Status.PASS
+
+
+@pytest.mark.parametrize(
+    "sink",
+    [
+        "click.echo(rendered)",
+        "print(rendered)",
+        "sys.stdout.write(rendered)",
+    ],
+)
+def test_json_output_accepts_assigned_helper_return_consumed_by_output_sink(
+    tmp_path, sink
+):
+    source = f"""\
+import click
+import json
+import sys
+
+def format_result(payload, as_json):
+    if as_json:
+        return json.dumps(payload)
+    return str(payload)
+
+@click.group()
+@click.option("--json", "use_json", is_flag=True)
+def cli(use_json):
+    rendered = format_result({{"ok": True}}, use_json)
+    {sink}
 """
     asset, _ = _harness(tmp_path, source, readme="CLI with JSON output.\n")
 

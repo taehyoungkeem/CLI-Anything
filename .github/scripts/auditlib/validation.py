@@ -1673,6 +1673,7 @@ def _analyze_json_statements(
             for truth in truths
         )
         exclusively_true = reachable_truths == frozenset({True})
+        direct_emission_truths: set[bool] = set()
         next_states: list[tuple[frozenset[bool], frozenset[str]]] = []
         for truths, serialized in current_states:
             if isinstance(statement, ast.If):
@@ -1715,9 +1716,9 @@ def _analyze_json_statements(
                 definitions,
                 returning_helpers,
             )
-            if exclusively_true and direct_emission:
-                emits = True
-            if True in reachable_truths and helper_emission:
+            if direct_emission:
+                direct_emission_truths.update(truths)
+            if True in truths and helper_emission:
                 emits = True
 
             if isinstance(statement, ast.Return):
@@ -1754,7 +1755,32 @@ def _analyze_json_statements(
                     or _references_names(value, set(serialized))
                 ):
                     updated_serialized.update(assigned_names)
+                elif value is not None:
+                    helper_polarity = _controlled_helper_return_polarity(
+                        value,
+                        controlled,
+                        definitions,
+                        returning_helpers,
+                    )
+                    if helper_polarity is not None:
+                        serialized_truths = truths & frozenset({helper_polarity})
+                        plain_truths = truths - serialized_truths
+                        if serialized_truths:
+                            helper_serialized = updated_serialized | assigned_names
+                            next_states.append(
+                                (
+                                    serialized_truths,
+                                    frozenset(helper_serialized),
+                                )
+                            )
+                        if plain_truths:
+                            next_states.append(
+                                (plain_truths, frozenset(updated_serialized))
+                            )
+                        continue
             next_states.append((truths, frozenset(updated_serialized)))
+        if direct_emission_truths == {True}:
+            emits = True
         current_states = list(dict.fromkeys(next_states))
         if not current_states:
             break
@@ -1844,6 +1870,30 @@ def _node_has_sunk_helper_return(
                 if _propagated_parameters(call, helper, controlled):
                     return True
     return False
+
+
+def _controlled_helper_return_polarity(
+    node: ast.AST,
+    controlled: set[str],
+    definitions: Mapping[str, ast.FunctionDef | ast.AsyncFunctionDef],
+    returning_helpers: set[str],
+) -> bool | None:
+    polarities: set[bool] = set()
+    for call in (
+        candidate
+        for candidate in ast.walk(node)
+        if isinstance(candidate, ast.Call) and isinstance(candidate.func, ast.Name)
+    ):
+        helper = definitions.get(call.func.id)
+        if helper is None or helper.name not in returning_helpers:
+            continue
+        for argument in (*call.args, *(keyword.value for keyword in call.keywords)):
+            polarity = _json_condition_polarity(argument, controlled)
+            if polarity is not None:
+                polarities.add(polarity)
+    if len(polarities) == 1:
+        return next(iter(polarities))
+    return None
 
 
 def _contains_json_serializer(
