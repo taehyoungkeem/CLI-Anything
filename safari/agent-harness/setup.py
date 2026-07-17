@@ -59,6 +59,8 @@ setup(
     package_data={
         "cli_anything.safari": [
             "skills/*.md",
+            "skills/references/*.md",
+            "skills/references/*.json",
             "skills/scripts/*.py",
             "resources/*.json",
             "README.md",

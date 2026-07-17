@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import ast
+import importlib
 import importlib.util
 import re
+import sys
 from pathlib import Path
 from types import ModuleType
+from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
+
+import click
+from click.testing import CliRunner
 
 from auditlib.discovery import SkillAsset, hash_tree
 from auditlib.models import Status
@@ -17,17 +23,17 @@ SCRIPTS_DIR = REPOSITORY_ROOT / ".github" / "scripts"
 ROOT_SKILLS_DIR = REPOSITORY_ROOT / "skills"
 POLICY = {"provider_extensions": {}}
 MARKDOWN_LINK = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
-RESOURCE_DIRECTORIES = frozenset({"assets", "references", "scripts"})
-RESOURCE_CODE_SPAN = re.compile(
-    r"`((?:" + "|".join(sorted(RESOURCE_DIRECTORIES)) + r")/[^`\s]+)`"
-)
-# These upstream UniMol links point outside its portable root-skill package.
-# Migrating that external layout is outside Task 8; keep this list closed.
+CODE_SPAN = re.compile(r"`([^`\n]+)`")
+RESOURCE_DIRECTORIES = frozenset({"assets", "references", "resources", "scripts"})
+# These pre-existing UniMol and Mubu docs live outside their portable root-skill
+# packages. Migrating those unrelated skills is outside Task 8; keep this list closed.
 NONBUNDLED_LINK_EXCEPTIONS = frozenset(
     {
         ("cli-anything-unimol-tools", "../UNIMOL_TOOLS.md"),
         ("cli-anything-unimol-tools", "../docs/guides/02-QUICK-START.md"),
         ("cli-anything-unimol-tools", "../docs/README.md"),
+        ("cli-anything-mubu", "README.md"),
+        ("cli-anything-mubu", "TEST.md"),
     }
 )
 
@@ -78,7 +84,23 @@ def _relative_markdown_targets(skill_file: Path) -> list[Path]:
     content = skill_file.read_text(encoding="utf-8")
     targets: list[Path] = []
     seen: set[Path] = set()
-    raw_targets = MARKDOWN_LINK.findall(content) + RESOURCE_CODE_SPAN.findall(content)
+    code_span_targets = []
+    for value in CODE_SPAN.findall(content):
+        candidate = value.strip()
+        parsed = urlsplit(candidate)
+        if (
+            parsed.scheme
+            or parsed.netloc
+            or not parsed.path
+            or parsed.path.startswith(("/", "~/"))
+        ):
+            continue
+        path = Path(unquote(parsed.path))
+        first_part = path.parts[0] if path.parts else ""
+        if first_part in RESOURCE_DIRECTORIES or path.suffix.lower() == ".md":
+            code_span_targets.append(candidate)
+
+    raw_targets = MARKDOWN_LINK.findall(content) + code_span_targets
     for raw_target in raw_targets:
         target = raw_target.strip()
         if target.startswith("<") and target.endswith(">"):
@@ -142,6 +164,90 @@ def _configure_validation(module: ModuleType, repo_root: Path) -> None:
     )
 
 
+def _load_jumpserver_click_root() -> click.Group:
+    requests_module = ModuleType("requests")
+    requests_module.Response = type("Response", (), {})
+    requests_module.Session = type("Session", (), {})
+    adapters_module = ModuleType("requests.adapters")
+    adapters_module.HTTPAdapter = type("HTTPAdapter", (), {})
+    requests_module.adapters = adapters_module
+
+    urllib3_module = ModuleType("urllib3")
+    urllib3_util_module = ModuleType("urllib3.util")
+    retry_module = ModuleType("urllib3.util.retry")
+    retry_module.Retry = type("Retry", (), {})
+    urllib3_util_module.retry = retry_module
+    urllib3_module.util = urllib3_util_module
+
+    stubs = {
+        "requests": requests_module,
+        "requests.adapters": adapters_module,
+        "urllib3": urllib3_module,
+        "urllib3.util": urllib3_util_module,
+        "urllib3.util.retry": retry_module,
+    }
+    harness_root = REPOSITORY_ROOT / "jumpserver" / "agent-harness"
+    with patch.dict(sys.modules, stubs):
+        sys.path.insert(0, str(harness_root))
+        try:
+            module = importlib.import_module(
+                "cli_anything.jumpserver.jumpserver_cli"
+            )
+        finally:
+            sys.path.remove(str(harness_root))
+    return module.main
+
+
+def _jumpserver_click_help_catalog() -> dict[str, str]:
+    root = _load_jumpserver_click_root()
+    runner = CliRunner()
+    catalog: dict[str, str] = {}
+
+    def visit(group: click.Group, prefix: tuple[str, ...] = ()) -> None:
+        for name, command in group.commands.items():
+            path = (*prefix, name)
+            if isinstance(command, click.Group):
+                visit(command, path)
+                continue
+            result = runner.invoke(
+                root,
+                [*path, "--help"],
+                prog_name="cli-anything-jumpserver",
+                terminal_width=100,
+                color=False,
+            )
+            assert result.exit_code == 0, (" ".join(path), result.output)
+            catalog[" ".join(path)] = result.output.rstrip()
+
+    visit(root)
+    return catalog
+
+
+def _parse_jumpserver_help_reference(reference: Path) -> dict[str, str]:
+    lines = reference.read_text(encoding="utf-8").splitlines()
+    catalog: dict[str, str] = {}
+    index = 0
+    while index < len(lines):
+        heading = re.fullmatch(r"## `([^`]+)`", lines[index])
+        if heading is None:
+            index += 1
+            continue
+        command_path = heading.group(1)
+        index += 1
+        while index < len(lines) and not lines[index]:
+            index += 1
+        assert lines[index] == "```text", command_path
+        index += 1
+        help_lines = []
+        while index < len(lines) and lines[index] != "```":
+            help_lines.append(lines[index])
+            index += 1
+        assert index < len(lines), command_path
+        catalog[command_path] = "\n".join(help_lines)
+        index += 1
+    return catalog
+
+
 def test_all_root_skills_pass_agent_skills_standard():
     failures = [
         failure
@@ -176,14 +282,16 @@ def test_all_root_skill_markdown_resource_references_exist():
     assert missing == [], "\n" + "\n".join(missing)
 
 
-def test_resource_reference_extractor_catches_missing_code_span(tmp_path):
+def test_resource_reference_extractor_catches_local_resource_code_spans(tmp_path):
     skill_file = _write(
         tmp_path / "fixture" / "SKILL.md",
-        "Read `references/missing.md` for exact commands.\n",
+        "Read `references/missing.md`, `resources/tools.json`, and `HARNESS.md`.\n",
     )
 
     assert _relative_markdown_targets(skill_file) == [
-        skill_file.parent / "references" / "missing.md"
+        skill_file.parent / "references" / "missing.md",
+        skill_file.parent / "resources" / "tools.json",
+        skill_file.parent / "HARNESS.md",
     ]
 
 
@@ -198,98 +306,53 @@ def test_resource_reference_extractor_catches_other_relative_markdown_links(tmp_
     ]
 
 
-def test_nonbundled_relative_link_exceptions_are_limited_to_unimol():
+def test_nonbundled_relative_link_exceptions_are_explicitly_locked():
     assert NONBUNDLED_LINK_EXCEPTIONS == frozenset(
         {
             ("cli-anything-unimol-tools", "../UNIMOL_TOOLS.md"),
             ("cli-anything-unimol-tools", "../docs/guides/02-QUICK-START.md"),
             ("cli-anything-unimol-tools", "../docs/README.md"),
+            ("cli-anything-mubu", "README.md"),
+            ("cli-anything-mubu", "TEST.md"),
         }
     )
 
 
-def test_jumpserver_command_reference_preserves_command_coverage():
-    skill_dir = ROOT_SKILLS_DIR / "cli-anything-jumpserver"
-    skill_text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
-    reference = skill_dir / "references" / "command-reference.md"
-    required_commands = (
-        "auth login",
-        "auth logout",
-        "auth status",
-        "auth org",
-        "asset list",
-        "asset get",
-        "asset create",
-        "asset update",
-        "asset delete",
-        "asset node list",
-        "asset node create",
-        "asset node delete",
-        "asset node add-assets",
-        "asset platform list",
-        "asset gateway list",
-        "asset gateway test",
-        "asset zone list",
-        "user list",
-        "user get",
-        "user create",
-        "user update",
-        "user delete",
-        "user reset-password",
-        "user unblock",
-        "user profile",
-        "user my-assets",
-        "user group list",
-        "user group create",
-        "user group members",
-        "perm list",
-        "perm get",
-        "perm create",
-        "perm update",
-        "perm delete",
-        "perm users",
-        "perm assets",
-        "account list",
-        "account get",
-        "account create",
-        "account update",
-        "account delete",
-        "account secret view",
-        "account secret history",
-        "account template list",
-        "session list",
-        "session get",
-        "session replay",
-        "session kill",
-        "session command list",
-        "session terminal list",
-        "session terminal status",
-        "audit login",
-        "audit operate",
-        "audit ftp",
-        "audit password",
-        "audit activity",
-        "ops job-list",
-        "ops job-log",
-        "ops adhoc-list",
-        "ops playbook-list",
-        "system settings",
-        "system health",
-        "system info",
-        "label list",
-        "role list",
-        "role bindings",
+def test_jumpserver_command_reference_matches_click_declarations():
+    source_reference = (
+        REPOSITORY_ROOT
+        / "jumpserver"
+        / "agent-harness"
+        / "cli_anything"
+        / "jumpserver"
+        / "skills"
+        / "references"
+        / "command-reference.md"
     )
+    reference = (
+        ROOT_SKILLS_DIR
+        / "cli-anything-jumpserver"
+        / "references"
+        / "command-reference.md"
+    )
+    expected = _jumpserver_click_help_catalog()
+    actual = _parse_jumpserver_help_reference(reference)
 
-    assert "references/command-reference.md" in skill_text
-    assert reference.is_file()
-    reference_text = reference.read_text(encoding="utf-8")
-    missing = [
-        command
-        for command in required_commands
-        if f"`{command}`" not in reference_text
-    ]
-    assert missing == []
+    assert reference.read_bytes() == source_reference.read_bytes()
+    assert len(expected) == 66
+    assert sorted(actual) == sorted(expected)
+    mismatched = [path for path in expected if actual[path] != expected[path]]
+    assert mismatched == []
+
+    # Preserve the essential descriptions that existed in the 6c8dae0 catalog.
+    essential_descriptions = {
+        "user create": "Create a new user.",
+        "perm create": "Create a new asset permission.",
+        "session list": "List terminal sessions.",
+        "session command list": "List command records.",
+    }
+    for path, description in essential_descriptions.items():
+        assert description in actual[path]
 
 
 def test_iterm2_resource_alias_is_explicit_and_byte_identical():
@@ -336,6 +399,32 @@ def test_safari_skill_script_matches_authoritative_harness_script():
     assert mirrored.read_bytes() == authoritative.read_bytes()
 
 
+def test_safari_portable_references_match_authoritative_sources():
+    safari_harness = REPOSITORY_ROOT / "safari" / "agent-harness"
+    cases = {
+        "tools.json": safari_harness
+        / "cli_anything"
+        / "safari"
+        / "resources"
+        / "tools.json",
+        "harness.md": safari_harness / "HARNESS.md",
+        "test.md": safari_harness
+        / "cli_anything"
+        / "safari"
+        / "tests"
+        / "TEST.md",
+        "readme.md": safari_harness / "cli_anything" / "safari" / "README.md",
+        "architecture.md": safari_harness / "SAFARI.md",
+    }
+    packaged = safari_harness / "cli_anything" / "safari" / "skills" / "references"
+    mirrored = ROOT_SKILLS_DIR / "cli-anything-safari" / "references"
+
+    for name, authoritative in cases.items():
+        expected = authoritative.read_bytes()
+        assert (packaged / name).read_bytes() == expected
+        assert (mirrored / name).read_bytes() == expected
+
+
 def test_progressive_disclosure_references_are_packaged():
     cases = (
         (
@@ -357,6 +446,16 @@ def test_progressive_disclosure_references_are_packaged():
             REPOSITORY_ROOT / "safari" / "agent-harness" / "setup.py",
             "cli_anything.safari",
             "skills/scripts/*.py",
+        ),
+        (
+            REPOSITORY_ROOT / "safari" / "agent-harness" / "setup.py",
+            "cli_anything.safari",
+            "skills/references/*.md",
+        ),
+        (
+            REPOSITORY_ROOT / "safari" / "agent-harness" / "setup.py",
+            "cli_anything.safari",
+            "skills/references/*.json",
         ),
     )
     missing = []

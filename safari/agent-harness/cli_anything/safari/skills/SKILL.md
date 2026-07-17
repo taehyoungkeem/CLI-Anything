@@ -15,9 +15,9 @@ A command-line interface for Safari browser automation on macOS. Wraps the
 server in a Python Click CLI.
 
 **Feature parity is guaranteed.** Every Click command is generated
-automatically from `safari-mcp`'s tool schema (bundled as
-`resources/tools.json`). All 84 tools are reachable with the exact
-argument names and types the MCP server expects.
+automatically from `safari-mcp`'s tool schema (bundled in the portable
+[tool registry](references/tools.json)). All 84 tools are reachable with
+the exact argument names and types the MCP server expects.
 
 ## When to use this CLI
 
@@ -204,8 +204,9 @@ There is **no persistent session**, no undo/redo, no document model.
 Every CLI invocation starts with fresh state. Safari MCP itself is
 stateless per-call: each `tool` command spawns a fresh
 `npx safari-mcp` subprocess, performs the action, and exits. This is a
-deliberate design choice; see `HARNESS.md` and `TEST.md` for the
-reasoning behind the deviation from the standard undo/redo pattern.
+deliberate design choice; see the [harness rationale](references/harness.md)
+and [test strategy](references/test.md) for the reasoning behind the deviation
+from the standard undo/redo pattern.
 
 ## Output Formats
 
@@ -383,11 +384,14 @@ it when the upstream tool list changes.
 
 ## More Information
 
-- **Full documentation:** `cli_anything/safari/README.md` in the package
-- **Test coverage:** `cli_anything/safari/tests/TEST.md` in the package
-- **Architecture analysis:** `safari/agent-harness/SAFARI.md`
-- **Methodology:** `cli-anything-plugin/HARNESS.md`
-- **MCP backend pattern:** `cli-anything-plugin/guides/mcp-backend.md`
+- **Full documentation:** [portable README](references/readme.md)
+- **Test coverage:** [portable test guide](references/test.md)
+- **Architecture analysis:**
+  [portable architecture notes](references/architecture.md)
+- **Methodology:**
+  [CLI-Anything harness methodology](https://github.com/HKUDS/CLI-Anything/blob/main/cli-anything-plugin/HARNESS.md)
+- **MCP backend pattern:**
+  [upstream pattern guide](https://github.com/HKUDS/CLI-Anything/blob/main/cli-anything-plugin/guides/mcp-backend.md)
 
 ## Version
 
