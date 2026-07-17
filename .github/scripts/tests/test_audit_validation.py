@@ -467,6 +467,39 @@ def render():
     assert result.status is Status.BLOCKED
 
 
+def test_nested_placeholder_backend_is_not_rescued_by_generic_helpers(tmp_path):
+    source = VALID_CLI + """\
+
+@cli.command("render")
+def render():
+    pass
+"""
+    asset, package = _harness(
+        tmp_path,
+        source,
+        readme=VALID_README + "Render image artifacts with the editor backend.\n",
+    )
+    _write(package / "core" / "render.py", "def render_output(path):\n    return path\n")
+    _write(
+        package / "utils" / "editor_backend.py",
+        "def connect():\n"
+        "    if True:\n"
+        "        raise NotImplementedError\n\n"
+        "def load_config():\n"
+        "    return {'quality': 'preview'}\n\n"
+        "def request_status():\n"
+        "    return 'ready'\n",
+    )
+
+    result = next(
+        result
+        for result in validate_harness(asset, infer_harness_capabilities(asset))
+        if result.check_id == "render-backend"
+    )
+
+    assert result.status is Status.BLOCKED
+
+
 @pytest.mark.parametrize(
     ("capability", "module_path", "module_source", "check_id"),
     [
@@ -534,6 +567,37 @@ def render():
     assert result.status is Status.FAIL
 
 
+def test_render_capability_requires_contextual_behavior_not_generate_helper(
+    tmp_path,
+):
+    source = VALID_CLI + """\
+
+@cli.command("render")
+def render():
+    pass
+"""
+    asset, package = _harness(
+        tmp_path,
+        source,
+        readme=VALID_README + "Render an image artifact with the editor.\n",
+    )
+    _write(
+        package / "core" / "render.py",
+        "def render_output(path):\n"
+        "    pass\n\n"
+        "def generate_id():\n"
+        "    return 'asset-1'\n",
+    )
+
+    result = next(
+        result
+        for result in validate_harness(asset, infer_harness_capabilities(asset))
+        if result.check_id == "render-export-behavior"
+    )
+
+    assert result.status is Status.FAIL
+
+
 def test_output_test_requires_render_invocation_and_asserted_result(tmp_path):
     source = VALID_CLI + """\
 
@@ -564,6 +628,39 @@ def render():
     assert result.status is Status.FAIL
 
 
+@pytest.mark.parametrize("result_name", ["image", "scene", "document"])
+def test_output_test_accepts_any_directly_linked_render_result(
+    tmp_path, result_name
+):
+    source = VALID_CLI + """\
+
+@cli.command("render")
+def render():
+    pass
+"""
+    asset, package = _harness(
+        tmp_path,
+        source,
+        readme=VALID_README + "Render image artifacts with the editor backend.\n",
+    )
+    _write(package / "core" / "render.py", "def render_output(path):\n    return path\n")
+    _write(package / "utils" / "editor_backend.py", "def connect():\n    return 'ready'\n")
+    _write(
+        package / "tests" / "test_render_output.py",
+        "def test_render_output(tmp_path):\n"
+        f"    {result_name} = render_output(tmp_path / 'artifact.png')\n"
+        f"    assert {result_name}.exists()\n",
+    )
+
+    result = next(
+        result
+        for result in validate_harness(asset, infer_harness_capabilities(asset))
+        if result.check_id == "render-output-test"
+    )
+
+    assert result.status is Status.PASS
+
+
 def test_api_data_export_command_is_not_an_editor_export_capability(tmp_path):
     source = VALID_CLI + """\
 
@@ -575,6 +672,36 @@ def export_users():
         tmp_path,
         source,
         readme=VALID_README + "Export API user records as JSON data for backup.\n",
+    )
+    capabilities = infer_harness_capabilities(asset)
+    by_id = {
+        result.check_id: result
+        for result in validate_harness(asset, capabilities)
+    }
+
+    assert "render_export" not in capabilities
+    assert by_id["render-export-behavior"].status is Status.NOT_APPLICABLE
+    assert by_id["render-backend"].status is Status.NOT_APPLICABLE
+    assert by_id["render-output-test"].status is Status.NOT_APPLICABLE
+
+
+@pytest.mark.parametrize("record_type", ["media", "document"])
+def test_api_record_exports_with_editor_nouns_are_not_editor_capabilities(
+    tmp_path, record_type
+):
+    source = VALID_CLI + f"""\
+
+@cli.command("export-{record_type}")
+def export_records():
+    return {{"{record_type}": []}}
+"""
+    asset, _ = _harness(
+        tmp_path,
+        source,
+        readme=(
+            VALID_README
+            + f"Export {record_type} JSON records from the API data service.\n"
+        ),
     )
     capabilities = infer_harness_capabilities(asset)
     by_id = {
@@ -641,6 +768,53 @@ def run_repl():
             return
 """
     asset, _ = _harness(tmp_path, source, readme=VALID_README)
+
+    capabilities = infer_harness_capabilities(asset)
+
+    assert "repl" in capabilities
+
+
+def test_default_repl_rejects_inverted_no_subcommand_condition(tmp_path):
+    source = """\
+import click
+
+@click.group(invoke_without_command=True)
+@click.option("--json", is_flag=True)
+@click.pass_context
+def cli(ctx, json):
+    if not (ctx.invoked_subcommand is None):
+        run_repl()
+
+def run_repl():
+    return input("> ")
+"""
+    asset, _ = _harness(tmp_path, source, readme=VALID_README)
+
+    capabilities = infer_harness_capabilities(asset)
+
+    assert "repl" not in capabilities
+
+
+def test_default_repl_resolves_relative_imported_definition_without_importing(
+    tmp_path,
+):
+    source = """\
+import click
+from .repl import run_repl
+
+@click.group(invoke_without_command=True)
+@click.option("--json", is_flag=True)
+@click.pass_context
+def cli(ctx, json):
+    if ctx.invoked_subcommand is None:
+        run_repl()
+"""
+    asset, package = _harness(tmp_path, source, readme=VALID_README)
+    _write(
+        package / "repl.py",
+        "def run_repl():\n"
+        "    return input('> ')\n",
+    )
 
     capabilities = infer_harness_capabilities(asset)
 

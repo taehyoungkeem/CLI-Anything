@@ -40,13 +40,22 @@ EDITOR_EXPORT_TERMS = frozenset(
     "artifact audio canvas document frame image media mesh model preview scene "
     "texture video".split()
 )
+EXPLICIT_EDITOR_CONTEXT_TERMS = frozenset(
+    "artifact canvas editor frame mesh model preview render scene texture".split()
+)
+API_EXPORT_CONTEXT_TERMS = frozenset(
+    "api data database json record records row rows service table tables".split()
+)
 CAPABILITY_BEHAVIOR_TERMS = {
     "project": frozenset("create load open persist read save write".split()),
     "session": frozenset("checkpoint history redo restore snapshot undo".split()),
-    "render_export": frozenset("execute export generate render save write".split()),
+    "render_export": EDITOR_EXPORT_TERMS | frozenset("export output render".split()),
 }
 BACKEND_ACTION_TERMS = frozenset(
-    "connect execute export generate invoke load open render request run save".split()
+    "connect execute export invoke open render run save".split()
+)
+BACKEND_HELPER_TERMS = frozenset(
+    "config description id info message metadata name status".split()
 )
 
 
@@ -156,6 +165,7 @@ def infer_harness_capabilities(asset: HarnessAsset) -> frozenset[str]:
     command_names: set[str] = set()
     has_default_repl = False
 
+    parsed_sources: list[tuple[Path, ast.Module]] = []
     for source_path in sorted(package_root.rglob("*.py")):
         if _is_test_path(source_path, package_root):
             continue
@@ -163,6 +173,10 @@ def infer_harness_capabilities(asset: HarnessAsset) -> frozenset[str]:
         tree = _parse_python(source)
         if tree is None:
             continue
+        parsed_sources.append((source_path, tree))
+
+    definition_index = _package_definition_index(package_root, parsed_sources)
+    for source_path, tree in parsed_sources:
         module_aliases, decorator_aliases = _click_imports(tree)
         group_names = _click_group_names(
             tree, module_aliases, decorator_aliases
@@ -172,6 +186,12 @@ def infer_harness_capabilities(asset: HarnessAsset) -> frozenset[str]:
             module_aliases,
             decorator_aliases,
             group_names,
+            _relative_imported_definitions(
+                source_path,
+                package_root,
+                tree,
+                definition_index,
+            ),
         )
 
         for node in ast.walk(tree):
@@ -575,11 +595,16 @@ def _has_structural_default_repl(
     module_aliases: set[str],
     decorator_aliases: Mapping[str, str],
     group_names: set[str],
+    imported_definitions: Mapping[
+        str, list[ast.FunctionDef | ast.AsyncFunctionDef]
+    ],
 ) -> bool:
     definitions: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             definitions.setdefault(node.name, []).append(node)
+    for name, imported in imported_definitions.items():
+        definitions.setdefault(name, []).extend(imported)
 
     for function in (
         node
@@ -623,22 +648,79 @@ def _has_structural_default_repl(
 
 def _is_no_subcommand_test(test: ast.expr) -> bool:
     if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
-        return any(
-            isinstance(node, ast.Attribute) and node.attr == "invoked_subcommand"
-            for node in ast.walk(test.operand)
-        )
-    if not isinstance(test, ast.Compare):
+        return _is_invoked_subcommand(test.operand)
+    if (
+        not isinstance(test, ast.Compare)
+        or len(test.ops) != 1
+        or not isinstance(test.ops[0], (ast.Is, ast.Eq))
+    ):
         return False
-    has_dispatch = any(
-        isinstance(node, ast.Attribute) and node.attr == "invoked_subcommand"
-        for node in ast.walk(test)
+    operands = (test.left, test.comparators[0])
+    return any(_is_invoked_subcommand(operand) for operand in operands) and any(
+        isinstance(operand, ast.Constant) and operand.value is None
+        for operand in operands
     )
-    compares_to_none = any(
-        isinstance(comparator, ast.Constant) and comparator.value is None
-        for comparator in test.comparators
+
+
+def _is_invoked_subcommand(node: ast.expr) -> bool:
+    return isinstance(node, ast.Attribute) and node.attr == "invoked_subcommand"
+
+
+def _package_definition_index(
+    package_root: Path,
+    parsed_sources: Iterable[tuple[Path, ast.Module]],
+) -> dict[str, dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]]]:
+    index: dict[
+        str, dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]]
+    ] = {}
+    for source_path, tree in parsed_sources:
+        module_name = _source_module_name(source_path, package_root)
+        definitions: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                definitions.setdefault(node.name, []).append(node)
+        index[module_name] = definitions
+    return index
+
+
+def _relative_imported_definitions(
+    source_path: Path,
+    package_root: Path,
+    tree: ast.Module,
+    definition_index: Mapping[
+        str, Mapping[str, list[ast.FunctionDef | ast.AsyncFunctionDef]]
+    ],
+) -> dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]]:
+    current_module = _source_module_name(source_path, package_root)
+    current_parts = current_module.split(".") if current_module else []
+    package_parts = (
+        current_parts
+        if source_path.name == "__init__.py"
+        else current_parts[:-1]
     )
-    checks_absence = any(isinstance(operator, (ast.Is, ast.Eq)) for operator in test.ops)
-    return has_dispatch and compares_to_none and checks_absence
+    imported: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+    for node in tree.body:
+        if not isinstance(node, ast.ImportFrom) or node.level < 1:
+            continue
+        parents_to_drop = node.level - 1
+        if parents_to_drop > len(package_parts):
+            continue
+        base_parts = package_parts[: len(package_parts) - parents_to_drop]
+        module_parts = node.module.split(".") if node.module else []
+        target_module = ".".join((*base_parts, *module_parts))
+        target_definitions = definition_index.get(target_module, {})
+        for alias in node.names:
+            definitions = target_definitions.get(alias.name, [])
+            if definitions:
+                imported.setdefault(alias.asname or alias.name, []).extend(definitions)
+    return imported
+
+
+def _source_module_name(source_path: Path, package_root: Path) -> str:
+    parts = list(source_path.relative_to(package_root).with_suffix("").parts)
+    if parts and parts[-1] == "__init__":
+        parts.pop()
+    return ".".join(parts)
 
 
 def _option_declarations(call: ast.Call) -> set[str]:
@@ -692,6 +774,15 @@ def _has_render_or_export_command(commands: set[str], documentation: str) -> boo
     command_terms = {
         token for command in candidates for token in command.split("-")
     }
+    has_api_data_context = (
+        bool({"api", "database", "service"} & documented_terms)
+        and len(API_EXPORT_CONTEXT_TERMS & documented_terms) >= 2
+    )
+    has_explicit_editor_context = bool(
+        EXPLICIT_EDITOR_CONTEXT_TERMS & documented_terms
+    )
+    if has_api_data_context and not has_explicit_editor_context:
+        return False
     return (
         "render" in documented_terms
         or bool(EDITOR_EXPORT_TERMS & documented_terms)
@@ -852,14 +943,19 @@ def _backend_definition_has_behavior(
         return False
     if isinstance(node, ast.ClassDef):
         return any(
-            any(token in method.name.lower() for token in BACKEND_ACTION_TERMS)
+            _is_backend_operation(method.name)
             and _definition_has_behavior(method)
             for method in node.body
             if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef))
         )
-    return any(
-        token in node.name.lower() for token in BACKEND_ACTION_TERMS
-    ) and _definition_has_behavior(node)
+    return _is_backend_operation(node.name) and _definition_has_behavior(node)
+
+
+def _is_backend_operation(name: str) -> bool:
+    terms = set(re.findall(r"[a-z0-9]+", name.lower()))
+    return bool(BACKEND_ACTION_TERMS & terms) and not bool(
+        BACKEND_HELPER_TERMS & terms
+    )
 
 
 def _definition_has_behavior(
@@ -871,10 +967,11 @@ def _definition_has_behavior(
             for child in node.body
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
         )
-    return any(
-        not _is_noop_statement(statement)
-        for statement in node.body
-    )
+    return _body_has_behavior(node.body)
+
+
+def _body_has_behavior(statements: Iterable[ast.stmt]) -> bool:
+    return any(not _is_noop_statement(statement) for statement in statements)
 
 
 def _is_noop_statement(statement: ast.stmt) -> bool:
@@ -889,6 +986,28 @@ def _is_noop_statement(statement: ast.stmt) -> bool:
         if isinstance(exception, ast.Call):
             exception = exception.func
         return _call_name(exception).split(".")[-1] == "NotImplementedError"
+    if isinstance(statement, ast.If):
+        return not _body_has_behavior(statement.body) and not _body_has_behavior(
+            statement.orelse
+        )
+    if isinstance(statement, (ast.For, ast.AsyncFor, ast.While)):
+        return not _body_has_behavior(statement.body) and not _body_has_behavior(
+            statement.orelse
+        )
+    if isinstance(statement, (ast.With, ast.AsyncWith)):
+        return not _body_has_behavior(statement.body)
+    if isinstance(statement, ast.Try) or type(statement).__name__ == "TryStar":
+        bodies = [
+            statement.body,
+            statement.orelse,
+            statement.finalbody,
+            *(handler.body for handler in statement.handlers),
+        ]
+        return all(not _body_has_behavior(body) for body in bodies)
+    if isinstance(statement, ast.Match):
+        return all(
+            not _body_has_behavior(case.body) for case in statement.cases
+        )
     return False
 
 
@@ -938,7 +1057,6 @@ def _test_asserts_rendered_output(
                 for name in _assigned_names(target)
             )
 
-    output_terms = {"output", "artifact", "result", "path", "file"}
     for assertion in (
         node for node in ast.walk(function) if isinstance(node, ast.Assert)
     ):
@@ -951,10 +1069,7 @@ def _test_asserts_rendered_output(
         asserted_names = {
             node.id for node in asserted_nodes if isinstance(node, ast.Name)
         }
-        tied_names = rendered_names & asserted_names
-        if tied_names and any(
-            term in name.lower() for name in tied_names for term in output_terms
-        ):
+        if rendered_names & asserted_names:
             return True
     return False
 
