@@ -1,0 +1,50 @@
+name: Audit assets
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/scripts/requirements-audit.txt
+
+      - name: Install audit dependencies
+        run: python -m pip install -r .github/scripts/requirements-audit.txt
+
+      - name: Test audit tooling
+        env:
+          PYTHONPATH: .github/scripts
+        run: python -m pytest .github/scripts/tests -q -p no:cacheprovider
+
+      - name: Run static asset audit
+        continue-on-error: true
+        run: |
+          mkdir -p audit-artifacts
+          python .github/scripts/audit_assets.py \
+            --repo-root . \
+            --codex-home "${{ runner.temp }}/codex-home" \
+            --mode static \
+            --json-out audit-artifacts/audit.json \
+            --markdown-out audit-artifacts/audit.md
+
+      - name: Upload static audit reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asset-audit-reports
+          path: audit-artifacts/
+          if-no-files-found: error
