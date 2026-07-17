@@ -83,11 +83,13 @@ def validate_build_backend_wheelhouse(
             "installed execution requires --build-backend-wheelhouse"
         )
     lock = load_build_backend_lock(lock_path)
-    root = wheelhouse.expanduser().absolute()
-    if root.is_symlink():
+    requested_root = wheelhouse.expanduser().absolute()
+    try:
+        root = requested_root.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
         raise BuildBackendError(
-            f"build-backend wheelhouse must not be a symlink: {root}"
-        )
+            f"cannot resolve build-backend wheelhouse {requested_root}: {error}"
+        ) from error
     if not root.is_dir():
         raise BuildBackendError(f"build-backend wheelhouse is not a directory: {root}")
     wheel = root / lock.filename

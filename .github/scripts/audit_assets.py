@@ -73,10 +73,15 @@ ENVIRONMENT_LOOKUP_PATTERN = re.compile(
     r"[\"']([A-Z][A-Z0-9_]*)[\"']"
 )
 PYTHON_DEPENDENCY_PATTERN = re.compile(
-    r"(?i)(?:ModuleNotFoundError|ImportError|No module named)"
+    r"(?i)(?:ModuleNotFoundError|No module named)"
 )
 EXTERNAL_EXECUTABLE_PATTERN = re.compile(
-    r"(?i)(?:command not found|executable[^\n]*(?:not found|missing))"
+    r"(?i)(?:command not found|executables? not available|"
+    r"executable[^\n]*(?:not found|missing))"
+)
+BARE_EXECUTABLE_FILE_NOT_FOUND_PATTERN = re.compile(
+    r"(?i)FileNotFoundError:[^\n]*No such file or directory:\s*"
+    r"[\"'](?P<candidate>[^\"']+)[\"']"
 )
 
 
@@ -602,6 +607,7 @@ def _installed_checks(
                 "install",
                 "--disable-pip-version-check",
                 "--no-input",
+                "--force-reinstall",
                 "--no-index",
                 "--no-deps",
                 "--only-binary=:all:",
@@ -1165,7 +1171,10 @@ def _classify_installed_outcome(
     if (
         not result.started
         and "executable became unavailable" in result.message.lower()
-    ) or EXTERNAL_EXECUTABLE_PATTERN.search(evidence):
+    ) or EXTERNAL_EXECUTABLE_PATTERN.search(evidence) or (
+        stage == "installed-console-command"
+        and _has_bare_executable_file_not_found(evidence)
+    ):
         return OutcomeCategory.MISSING_EXTERNAL_EXECUTABLE
     if result.status is Status.BLOCKED:
         return OutcomeCategory.POLICY_BLOCKED
@@ -1174,6 +1183,19 @@ def _classify_installed_outcome(
     if PYTHON_DEPENDENCY_PATTERN.search(evidence):
         return OutcomeCategory.MISSING_RUNTIME_PYTHON_DEPENDENCY
     return OutcomeCategory.EXECUTION_FAILURE
+
+
+def _has_bare_executable_file_not_found(evidence: str) -> bool:
+    match = BARE_EXECUTABLE_FILE_NOT_FOUND_PATTERN.search(evidence)
+    if match is None:
+        return False
+    candidate = match.group("candidate")
+    return (
+        candidate not in {".", ".."}
+        and "/" not in candidate
+        and "\\" not in candidate
+        and "." not in candidate
+    )
 
 
 def _blocked(

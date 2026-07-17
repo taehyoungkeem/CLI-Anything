@@ -87,3 +87,32 @@ def test_wheelhouse_validation_rejects_symlinked_wheel(tmp_path):
             wheelhouse,
             _lock(tmp_path / "lock.txt", digest),
         )
+
+
+def test_wheelhouse_validation_pins_canonical_path_across_symlink_retarget(
+    tmp_path,
+):
+    first_parent = tmp_path / "first"
+    second_parent = tmp_path / "second"
+    first_wheelhouse = first_parent / "wheels"
+    second_wheelhouse = second_parent / "wheels"
+    first_wheelhouse.mkdir(parents=True)
+    second_wheelhouse.mkdir(parents=True)
+    filename = "setuptools-83.0.0-py3-none-any.whl"
+    first_wheel = first_wheelhouse / filename
+    first_wheel.write_bytes(b"trusted locked wheel")
+    (second_wheelhouse / filename).write_bytes(b"retargeted wheel")
+    digest = hashlib.sha256(first_wheel.read_bytes()).hexdigest()
+    alias = tmp_path / "current"
+    alias.symlink_to(first_parent, target_is_directory=True)
+
+    provision = validate_build_backend_wheelhouse(
+        alias / "wheels",
+        _lock(tmp_path / "lock.txt", digest),
+    )
+    alias.unlink()
+    alias.symlink_to(second_parent, target_is_directory=True)
+
+    assert provision.wheelhouse == first_wheelhouse.resolve(strict=True)
+    assert provision.wheel_path == first_wheel.resolve(strict=True)
+    assert provision.wheel_path.read_bytes() == b"trusted locked wheel"

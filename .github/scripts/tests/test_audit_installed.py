@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -279,6 +280,176 @@ def test_installed_tier_uses_hash_locked_wheelhouse_and_reaches_real_help(
     assert "127.0.0.1:1" not in report_text
 
 
+def test_build_backend_force_reinstalls_locked_wheel_over_same_version(
+    tmp_path, monkeypatch
+):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    _minimal_harness(repo_root)
+    codex_home.mkdir()
+    wheelhouse, lock = _wheelhouse_and_lock(tmp_path)
+    wheel = wheelhouse / f"setuptools-{SETUPTOOLS_VERSION}-py3-none-any.whl"
+    monkeypatch.setattr(audit_assets, "BUILD_BACKEND_LOCK_PATH", lock)
+    original_probe = audit_assets._run_declared_probe
+    observation: dict[str, object] = {}
+
+    def instrumented_probe(
+        asset,
+        probe_id,
+        command,
+        timeout,
+        environment,
+        **kwargs,
+    ):
+        result = original_probe(
+            asset,
+            probe_id,
+            command,
+            timeout,
+            environment,
+            **kwargs,
+        )
+        if probe_id == "installed-environment" and result.status is Status.PASS:
+            environment_root = Path(command[-1])
+            python = audit_assets._environment_executable(environment_root, "python")
+            fixture_environment = audit_assets._execution_environment(
+                {
+                    "PIP_CONFIG_FILE": os.devnull,
+                    "PIP_NO_INDEX": "1",
+                    "PYTHONNOUSERSITE": "1",
+                }
+            )
+            installed = subprocess.run(
+                [
+                    str(python),
+                    "-m",
+                    "pip",
+                    "install",
+                    "--disable-pip-version-check",
+                    "--no-input",
+                    "--no-index",
+                    "--no-deps",
+                    str(wheel),
+                ],
+                check=False,
+                capture_output=True,
+                env=fixture_environment,
+                text=True,
+            )
+            assert installed.returncode == 0, installed.stderr
+            tampered = subprocess.run(
+                [
+                    str(python),
+                    "-c",
+                    (
+                        "from pathlib import Path; import setuptools; "
+                        "p=Path(setuptools.__file__); "
+                        "p.write_text(p.read_text() + "
+                        "'\\nAUDIT_PREEXISTING_MARKER = True\\n')"
+                    ),
+                ],
+                check=False,
+                capture_output=True,
+                env=fixture_environment,
+                text=True,
+            )
+            assert tampered.returncode == 0, tampered.stderr
+        if probe_id == "installed-build-backend" and result.status is Status.PASS:
+            inspected = subprocess.run(
+                [
+                    str(command[0]),
+                    "-c",
+                    (
+                        "from pathlib import Path; import setuptools; "
+                        "print('AUDIT_PREEXISTING_MARKER' in "
+                        "Path(setuptools.__file__).read_text())"
+                    ),
+                ],
+                check=False,
+                capture_output=True,
+                env=environment,
+                text=True,
+            )
+            assert inspected.returncode == 0, inspected.stderr
+            observation["marker_removed"] = inspected.stdout.strip() == "False"
+            observation["command"] = tuple(command)
+        return result
+
+    monkeypatch.setattr(audit_assets, "_run_declared_probe", instrumented_probe)
+    json_out = tmp_path / "audit.json"
+    args = _cli_args(repo_root, codex_home, json_out, tmp_path / "audit.md")
+    args.extend(["--build-backend-wheelhouse", str(wheelhouse)])
+
+    audit_main(args)
+
+    checks = json.loads(json_out.read_text(encoding="utf-8"))["checks"]
+    backend = next(
+        check for check in checks if check["check_id"] == "installed-build-backend"
+    )
+    assert backend["status"] == "PASS"
+    assert "--force-reinstall" in backend["command"]
+    assert observation["marker_removed"] is True
+    assert "--require-hashes" in observation["command"]
+    assert "--no-index" in observation["command"]
+
+
+def test_build_backend_hash_replacement_after_preflight_fails_closed(
+    tmp_path, monkeypatch
+):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    _minimal_harness(repo_root)
+    codex_home.mkdir()
+    wheelhouse, lock = _wheelhouse_and_lock(tmp_path)
+    wheel = wheelhouse / f"setuptools-{SETUPTOOLS_VERSION}-py3-none-any.whl"
+    monkeypatch.setattr(audit_assets, "BUILD_BACKEND_LOCK_PATH", lock)
+    original_probe = audit_assets._run_declared_probe
+
+    def replace_after_preflight(
+        asset,
+        probe_id,
+        command,
+        timeout,
+        environment,
+        **kwargs,
+    ):
+        result = original_probe(
+            asset,
+            probe_id,
+            command,
+            timeout,
+            environment,
+            **kwargs,
+        )
+        if probe_id == "installed-environment" and result.status is Status.PASS:
+            wheel.write_bytes(b"replacement after successful preflight")
+        return result
+
+    monkeypatch.setattr(
+        audit_assets,
+        "_run_declared_probe",
+        replace_after_preflight,
+    )
+    json_out = tmp_path / "audit.json"
+    args = _cli_args(repo_root, codex_home, json_out, tmp_path / "audit.md")
+    args.extend(["--build-backend-wheelhouse", str(wheelhouse)])
+
+    audit_main(args)
+
+    installed = {
+        check["check_id"]: check
+        for check in json.loads(json_out.read_text(encoding="utf-8"))["checks"]
+        if check["profile"] == "installed"
+    }
+    assert installed["installed-build-backend"]["status"] == "FAIL"
+    assert installed["installed-build-backend"]["outcome"] == (
+        "missing-build-backend"
+    )
+    assert "hash" in installed["installed-build-backend"]["message"].lower()
+    assert installed["editable-install"]["status"] == "BLOCKED"
+    assert installed["installed-console-command"]["status"] == "BLOCKED"
+
+
 def test_installed_tier_classifies_unsafe_setup_without_installing_it(
     tmp_path, monkeypatch
 ):
@@ -335,6 +506,21 @@ def test_installed_tier_classifies_unsafe_setup_without_installing_it(
         ),
         (
             ExecutionResult(
+                ("demo",),
+                Status.FAIL,
+                1,
+                0.1,
+                "",
+                "ImportError: cannot import name 'removed_symbol' from 'demo'",
+                "command exited with code 1",
+                "unisolated/user-trusted",
+                True,
+            ),
+            "installed-console-command",
+            OutcomeCategory.EXECUTION_FAILURE,
+        ),
+        (
+            ExecutionResult(
                 ("python", "-m", "pip"),
                 Status.FAIL,
                 1,
@@ -362,6 +548,54 @@ def test_installed_tier_classifies_unsafe_setup_without_installing_it(
             ),
             "installed-console-command",
             OutcomeCategory.MISSING_EXTERNAL_EXECUTABLE,
+        ),
+        (
+            ExecutionResult(
+                ("ffmpeg", "--version"),
+                Status.BLOCKED,
+                None,
+                0.0,
+                "",
+                "",
+                "probe blocked; executables not available: ffmpeg",
+                "unisolated/user-trusted",
+                False,
+            ),
+            "installed-console-command",
+            OutcomeCategory.MISSING_EXTERNAL_EXECUTABLE,
+        ),
+        (
+            ExecutionResult(
+                ("demo",),
+                Status.FAIL,
+                1,
+                0.1,
+                "",
+                "FileNotFoundError: [Errno 2] No such file or directory: 'ffmpeg'",
+                "command exited with code 1",
+                "unisolated/user-trusted",
+                True,
+            ),
+            "installed-console-command",
+            OutcomeCategory.MISSING_EXTERNAL_EXECUTABLE,
+        ),
+        (
+            ExecutionResult(
+                ("demo",),
+                Status.FAIL,
+                1,
+                0.1,
+                "",
+                (
+                    "FileNotFoundError: [Errno 2] No such file or directory: "
+                    "'/tmp/config.json'"
+                ),
+                "command exited with code 1",
+                "unisolated/user-trusted",
+                True,
+            ),
+            "installed-console-command",
+            OutcomeCategory.EXECUTION_FAILURE,
         ),
         (
             ExecutionResult(
