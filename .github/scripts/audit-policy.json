@@ -1,0 +1,18 @@
+{
+  "provider_extensions": {
+    "figma": [
+      "disable-model-invocation"
+    ],
+    "vito-agent-plugins": [
+      "argument-hint"
+    ]
+  },
+  "timeout_seconds": 120,
+  "unsafe_actions": [
+    "send",
+    "publish",
+    "delete",
+    "deploy",
+    "purchase"
+  ]
+}
