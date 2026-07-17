@@ -21,9 +21,11 @@ from auditlib.discovery import (
     discover_skills,
 )
 from auditlib.execution import (
-    BackendClassification,
+    BLOCKED_CONTEXT,
+    UNISOLATED_CONTEXT,
+    ExecutionPolicy,
     ExecutionResult,
-    classify_backend,
+    ProbeSpec,
     run_checked,
 )
 from auditlib.models import AuditReport, CheckResult, Severity, Status
@@ -45,10 +47,6 @@ SAFE_ENVIRONMENT_NAMES = (
     "SYSTEMROOT",
     "TMPDIR",
 )
-MISSING_DEPENDENCY_PATTERN = re.compile(
-    r"(?i)(ModuleNotFoundError|No module named|DistributionNotFound|"
-    r"command not found|could not find|not installed|No matching distribution)"
-)
 ENTRY_POINT_PATTERN = re.compile(
     r"^([A-Za-z0-9_.-]+)\s*=\s*[A-Za-z_][A-Za-z0-9_.]*:"
     r"[A-Za-z_][A-Za-z0-9_.]*$"
@@ -60,12 +58,6 @@ ENVIRONMENT_LOOKUP_PATTERN = re.compile(
     r"(?:getenv\(\s*|environ\.get\(\s*|environ\[\s*)"
     r"[\"']([A-Z][A-Z0-9_]*)[\"']"
 )
-APPLICATION_LOOKUP_PATTERN = re.compile(
-    r"(?:shutil\.)?which\(\s*[\"']([^\"']+)[\"']\s*\)"
-)
-SERVICE_URL_PATTERN = re.compile(r"https?://[^\s\"']+")
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, required=True)
@@ -76,6 +68,14 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
     )
     parser.add_argument("--select", action="append", default=[], metavar="ASSET_ID")
+    parser.add_argument(
+        "--allow-unisolated-execution",
+        action="store_true",
+        help=(
+            "run exact audit-owned probes without a portable sandbox; "
+            "requires explicit --select and labels all results user-trusted"
+        ),
+    )
     parser.add_argument("--json-out", type=Path, required=True)
     parser.add_argument("--markdown-out", type=Path, required=True)
     return parser
@@ -84,8 +84,20 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    json_out = args.json_out.expanduser().resolve()
+    markdown_out = args.markdown_out.expanduser().resolve()
+    if json_out == markdown_out:
+        parser.error("--json-out and --markdown-out resolve to the same destination")
     if args.mode == "backend" and not args.select:
         parser.error("--mode backend requires at least one --select harness:ASSET_ID")
+    if args.allow_unisolated_execution and args.mode == "static":
+        parser.error("--allow-unisolated-execution is invalid in static mode")
+    if (
+        args.allow_unisolated_execution
+        and args.mode != "static"
+        and not args.select
+    ):
+        parser.error("unisolated execution requires explicit --select values")
 
     repo_root = args.repo_root.expanduser().resolve()
     codex_home = args.codex_home.expanduser().resolve()
@@ -97,15 +109,36 @@ def main(argv: Sequence[str] | None = None) -> int:
     checks = _static_checks(assets, policy)
     timeout = _policy_timeout(policy)
     if args.mode in {"offline", "installed"}:
-        checks.extend(_offline_checks(selected, timeout, policy))
+        checks.extend(
+            _offline_checks(
+                selected,
+                timeout,
+                policy,
+                allow_unisolated=args.allow_unisolated_execution,
+            )
+        )
     if args.mode == "installed":
-        checks.extend(_installed_checks(selected, timeout, policy))
+        checks.extend(
+            _installed_checks(
+                selected,
+                timeout,
+                policy,
+                allow_unisolated=args.allow_unisolated_execution,
+            )
+        )
     if args.mode == "backend":
-        checks.extend(_backend_checks(selected, policy))
+        checks.extend(
+            _backend_checks(
+                selected,
+                policy,
+                timeout,
+                allow_unisolated=args.allow_unisolated_execution,
+            )
+        )
 
     report = AuditReport(assets, checks)
-    _write_report(args.json_out, render_json(report) + "\n")
-    _write_report(args.markdown_out, render_markdown(report))
+    _write_report(json_out, render_json(report) + "\n")
+    _write_report(markdown_out, render_markdown(report))
     return report.exit_code
 
 
@@ -205,6 +238,8 @@ def _offline_checks(
     harnesses: Sequence[HarnessAsset],
     timeout: float,
     policy: Mapping[str, object],
+    *,
+    allow_unisolated: bool,
 ) -> list[CheckResult]:
     checks: list[CheckResult] = []
     unsafe_actions = _unsafe_actions(policy)
@@ -218,16 +253,21 @@ def _offline_checks(
                     "PYTHONPATH": _python_path(Path(asset.path)),
                 }
             )
-            compile_result = run_checked(
-                [
-                    sys.executable,
-                    "-m",
-                    "compileall",
-                    "-q",
-                    str(Path(asset.path) / "cli_anything"),
-                ],
+            compile_command = [
+                sys.executable,
+                "-m",
+                "compileall",
+                "-q",
+                str(Path(asset.path) / "cli_anything"),
+            ]
+            compile_result = _run_declared_probe(
+                asset,
+                "offline-compile",
+                compile_command,
                 timeout,
                 environment,
+                allow_unisolated=allow_unisolated,
+                read_only=False,
             )
             checks.append(
                 _execution_check(asset, "offline-compile", "offline", compile_result)
@@ -241,9 +281,23 @@ def _offline_checks(
                         "offline-tests",
                         "offline",
                         "no unit or explicitly offline test module is present",
+                        execution_context=(
+                            UNISOLATED_CONTEXT
+                            if allow_unisolated
+                            else BLOCKED_CONTEXT
+                        ),
                     )
                 )
                 continue
+            test_command = [
+                sys.executable,
+                "-m",
+                "pytest",
+                *(str(path) for path in test_files),
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ]
             unsafe = _unsafe_source_action(test_files, unsafe_actions)
             if unsafe is not None:
                 checks.append(
@@ -252,6 +306,12 @@ def _offline_checks(
                         "offline-tests",
                         "offline",
                         f"refused test source containing unsafe action: {unsafe}",
+                        command=test_command,
+                        execution_context=(
+                            UNISOLATED_CONTEXT
+                            if allow_unisolated
+                            else BLOCKED_CONTEXT
+                        ),
                     )
                 )
                 continue
@@ -259,18 +319,14 @@ def _offline_checks(
                 **environment,
                 "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
             }
-            test_result = run_checked(
-                [
-                    sys.executable,
-                    "-m",
-                    "pytest",
-                    *(str(path) for path in test_files),
-                    "-q",
-                    "-p",
-                    "no:cacheprovider",
-                ],
+            test_result = _run_declared_probe(
+                asset,
+                "offline-tests",
+                test_command,
                 timeout,
                 test_environment,
+                allow_unisolated=allow_unisolated,
+                read_only=False,
             )
             checks.append(
                 _execution_check(asset, "offline-tests", "offline", test_result)
@@ -293,6 +349,8 @@ def _installed_checks(
     harnesses: Sequence[HarnessAsset],
     timeout: float,
     policy: Mapping[str, object],
+    *,
+    allow_unisolated: bool,
 ) -> list[CheckResult]:
     checks: list[CheckResult] = []
     unsafe_actions = _unsafe_actions(policy)
@@ -309,64 +367,100 @@ def _installed_checks(
                             "editable-install",
                             "installed",
                             f"refused setup source containing unsafe action: {unsafe}",
+                            execution_context=(
+                                UNISOLATED_CONTEXT
+                                if allow_unisolated
+                                else BLOCKED_CONTEXT
+                            ),
                         ),
                         _blocked(
                             asset,
                             "installed-console-command",
                             "installed",
                             "editable install was not safely available",
+                            execution_context=(
+                                UNISOLATED_CONTEXT
+                                if allow_unisolated
+                                else BLOCKED_CONTEXT
+                            ),
                         ),
                     ]
                 )
                 continue
 
             environment_root = temporary_root / f"venv-{index}"
-            create_result = run_checked(
-                [sys.executable, "-m", "venv", str(environment_root)],
+            python = _environment_executable(environment_root, "python")
+            install_command = [
+                str(python),
+                "-m",
+                "pip",
+                "install",
+                "--disable-pip-version-check",
+                "--no-input",
+                "--no-deps",
+                "--no-build-isolation",
+                "-e",
+                asset.path,
+            ]
+            create_command = [
+                sys.executable,
+                "-m",
+                "venv",
+                str(environment_root),
+            ]
+            create_result = _run_declared_probe(
+                asset,
+                "installed-environment",
+                create_command,
                 timeout,
                 _execution_environment(),
+                allow_unisolated=allow_unisolated,
+                read_only=False,
+            )
+            checks.append(
+                _execution_check(
+                    asset,
+                    "installed-environment",
+                    "installed",
+                    create_result,
+                )
             )
             if create_result.status is not Status.PASS:
                 checks.extend(
                     [
-                        _execution_check(
+                        _blocked(
                             asset,
                             "editable-install",
                             "installed",
-                            create_result,
+                            "isolated environment could not be created",
+                            command=install_command,
+                            execution_context=create_result.execution_context,
                         ),
                         _blocked(
                             asset,
                             "installed-console-command",
                             "installed",
                             "isolated environment could not be created",
+                            execution_context=create_result.execution_context,
                         ),
                     ]
                 )
                 continue
 
-            python = _environment_executable(environment_root, "python")
             pip_environment = _execution_environment(
                 {
                     "PIP_DISABLE_PIP_VERSION_CHECK": "1",
                     "PIP_NO_INDEX": "1",
                 }
             )
-            install_result = run_checked(
-                [
-                    str(python),
-                    "-m",
-                    "pip",
-                    "install",
-                    "--disable-pip-version-check",
-                    "--no-input",
-                    "--no-deps",
-                    "--no-build-isolation",
-                    "-e",
-                    asset.path,
-                ],
+            install_result = _run_declared_probe(
+                asset,
+                "editable-install",
+                install_command,
                 timeout,
                 pip_environment,
+                allow_unisolated=allow_unisolated,
+                read_only=False,
             )
             install_check = _execution_check(
                 asset,
@@ -382,6 +476,7 @@ def _installed_checks(
                         "installed-console-command",
                         "installed",
                         "editable install did not complete; console check not run",
+                        execution_context=install_result.execution_context,
                     )
                 )
                 continue
@@ -394,12 +489,16 @@ def _installed_checks(
                         "installed-console-command",
                         "installed",
                         "setup.py has no statically readable console_scripts entry",
+                        execution_context=UNISOLATED_CONTEXT,
                     )
                 )
                 continue
             command_path = _environment_executable(environment_root, command_name)
-            command_result = run_checked(
-                [str(command_path), "--help"],
+            console_command = [str(command_path), "--help"]
+            command_result = _run_declared_probe(
+                asset,
+                "installed-console-command",
+                console_command,
                 timeout,
                 _execution_environment(
                     {
@@ -407,6 +506,8 @@ def _installed_checks(
                         "PATH": str(command_path.parent),
                     }
                 ),
+                allow_unisolated=allow_unisolated,
+                read_only=True,
             )
             checks.append(
                 _execution_check(
@@ -422,6 +523,9 @@ def _installed_checks(
 def _backend_checks(
     harnesses: Sequence[HarnessAsset],
     policy: Mapping[str, object],
+    timeout: float,
+    *,
+    allow_unisolated: bool,
 ) -> list[CheckResult]:
     checks: list[CheckResult] = []
     unsafe_actions = _unsafe_actions(policy)
@@ -429,6 +533,8 @@ def _backend_checks(
         package_root = Path(asset.path) / "cli_anything"
         source_files = sorted(package_root.rglob("*.py"))
         unsafe = _unsafe_source_action(source_files, unsafe_actions)
+        probe, probe_error = _declared_backend_probe(asset, policy)
+        context = UNISOLATED_CONTEXT if allow_unisolated else BLOCKED_CONTEXT
         if unsafe is not None:
             checks.append(
                 _blocked(
@@ -436,8 +542,21 @@ def _backend_checks(
                     "backend-safety",
                     "backend",
                     f"backend source contains unsafe action {unsafe}; no probe executed",
+                    command=probe.argv if probe is not None else (),
+                    execution_context=context,
                 )
             )
+            checks.append(
+                _blocked(
+                    asset,
+                    "backend-availability",
+                    "backend",
+                    "static safety preflight refused backend execution",
+                    command=probe.argv if probe is not None else (),
+                    execution_context=context,
+                )
+            )
+            continue
         else:
             checks.append(
                 CheckResult(
@@ -451,56 +570,134 @@ def _backend_checks(
                 )
             )
 
-        classification = _classify_harness_backend(asset, source_files)
-        checks.append(_backend_check(asset, classification))
+        if probe is None:
+            source = "\n".join(_read_text(path) for path in source_files)
+            inferred_credentials = sorted(
+                name
+                for name in set(ENVIRONMENT_LOOKUP_PATTERN.findall(source))
+                if SENSITIVE_ENVIRONMENT_NAME.search(name)
+            )
+            message = probe_error or (
+                "no explicit read-only probe (ProbeSpec) is available"
+            )
+            if inferred_credentials:
+                message += "; undeclared credentials: " + ", ".join(
+                    inferred_credentials
+                )
+            checks.append(
+                _blocked(
+                    asset,
+                    "backend-availability",
+                    "backend",
+                    message,
+                    execution_context=context,
+                )
+            )
+            continue
+
+        environment = _execution_environment(
+            {
+                name: os.environ[name]
+                for name in probe.required_environment
+                if name in os.environ
+            }
+        )
+        execution_policy = ExecutionPolicy()
+        if allow_unisolated:
+            execution_policy = ExecutionPolicy.unisolated(
+                selected_asset_ids=(asset.asset_id,),
+                allowed_probes=(probe,),
+                available_applications=_availability_mapping(
+                    policy, "verified_applications"
+                ),
+                available_services=_availability_mapping(
+                    policy, "verified_services"
+                ),
+            )
+        result = run_checked(
+            probe.argv,
+            timeout,
+            environment,
+            policy=execution_policy,
+            probe=probe,
+            require_read_only=True,
+        )
+        checks.append(
+            _execution_check(
+                asset,
+                "backend-availability",
+                "backend",
+                result,
+            )
+        )
     return checks
 
 
-def _classify_harness_backend(
+def _declared_backend_probe(
     asset: HarnessAsset,
-    source_files: Sequence[Path],
-) -> BackendClassification:
-    source = "\n".join(_read_text(path) for path in source_files)
-    credential_names = sorted(
-        name
-        for name in set(ENVIRONMENT_LOOKUP_PATTERN.findall(source))
-        if SENSITIVE_ENVIRONMENT_NAME.search(name)
+    policy: Mapping[str, object],
+) -> tuple[ProbeSpec | None, str | None]:
+    configured = policy.get("backend_probes", {})
+    if not isinstance(configured, Mapping):
+        return None, "audit policy backend_probes must be an object"
+    raw_probe = configured.get(asset.asset_id)
+    if raw_probe is None:
+        return None, "no explicit read-only probe (ProbeSpec) is available"
+    if not isinstance(raw_probe, Mapping):
+        return None, f"backend ProbeSpec for {asset.asset_id} must be an object"
+
+    probe_id = raw_probe.get("probe_id")
+    argv = _string_sequence(raw_probe.get("argv"))
+    read_only = raw_probe.get("read_only")
+    if not isinstance(probe_id, str) or not probe_id:
+        return None, f"backend ProbeSpec for {asset.asset_id} has no probe_id"
+    if not argv:
+        return None, f"backend ProbeSpec for {asset.asset_id} has no exact argv"
+    if not isinstance(read_only, bool):
+        return None, f"backend ProbeSpec for {asset.asset_id} has no read_only flag"
+
+    requirement_fields: dict[str, tuple[str, ...]] = {}
+    for field in (
+        "required_executables",
+        "required_environment",
+        "required_applications",
+        "required_services",
+    ):
+        value = _string_sequence(raw_probe.get(field, []))
+        if value is None:
+            return None, f"backend ProbeSpec {asset.asset_id} has invalid {field}"
+        requirement_fields[field] = value
+    return (
+        ProbeSpec(
+            asset_id=asset.asset_id,
+            probe_id=probe_id,
+            argv=argv,
+            read_only=read_only,
+            **requirement_fields,
+        ),
+        None,
     )
-    application_names = sorted(set(APPLICATION_LOOKUP_PATTERN.findall(source)))
-    applications = {
-        name: _command_available(name)
-        for name in application_names
+
+
+def _string_sequence(value: object) -> tuple[str, ...] | None:
+    if not isinstance(value, list) or not all(
+        isinstance(item, str) for item in value
+    ):
+        return None
+    return tuple(value)
+
+
+def _availability_mapping(
+    policy: Mapping[str, object], key: str
+) -> dict[str, bool]:
+    configured = policy.get(key, {})
+    if not isinstance(configured, Mapping):
+        return {}
+    return {
+        str(name): value
+        for name, value in configured.items()
+        if isinstance(name, str) and isinstance(value, bool)
     }
-    services = {url: False for url in sorted(set(SERVICE_URL_PATTERN.findall(source)))}
-    return classify_backend(
-        applications=applications,
-        services=services,
-        credentials=credential_names,
-        probe_available=False,
-    )
-
-
-def _command_available(command: str) -> bool:
-    path = os.environ.get("PATH", "")
-    for directory in path.split(os.pathsep):
-        candidate = Path(directory) / command
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return True
-    return False
-
-
-def _backend_check(
-    asset: HarnessAsset, classification: BackendClassification
-) -> CheckResult:
-    return CheckResult(
-        asset.asset_id,
-        "backend-availability",
-        "backend",
-        classification.status,
-        Severity.INFO if classification.status is Status.PASS else Severity.WARNING,
-        True,
-        classification.message,
-    )
 
 
 def _execution_environment(
@@ -514,6 +711,50 @@ def _execution_environment(
     if additions:
         environment.update({name: str(value) for name, value in additions.items()})
     return environment
+
+
+def _run_declared_probe(
+    asset: HarnessAsset,
+    probe_id: str,
+    command: Sequence[str],
+    timeout: float,
+    environment: Mapping[str, str],
+    *,
+    allow_unisolated: bool,
+    read_only: bool,
+    required_environment: Sequence[str] = (),
+    required_applications: Sequence[str] = (),
+    required_services: Sequence[str] = (),
+    available_applications: Mapping[str, bool] | None = None,
+    available_services: Mapping[str, bool] | None = None,
+    require_read_only: bool = False,
+) -> ExecutionResult:
+    probe = ProbeSpec(
+        asset_id=asset.asset_id,
+        probe_id=probe_id,
+        argv=tuple(str(part) for part in command),
+        read_only=read_only,
+        required_executables=(str(command[0]),),
+        required_environment=tuple(required_environment),
+        required_applications=tuple(required_applications),
+        required_services=tuple(required_services),
+    )
+    execution_policy = ExecutionPolicy()
+    if allow_unisolated:
+        execution_policy = ExecutionPolicy.unisolated(
+            selected_asset_ids=(asset.asset_id,),
+            allowed_probes=(probe,),
+            available_applications=available_applications,
+            available_services=available_services,
+        )
+    return run_checked(
+        command,
+        timeout,
+        environment,
+        policy=execution_policy,
+        probe=probe,
+        require_read_only=require_read_only,
+    )
 
 
 def _python_path(harness_root: Path) -> str:
@@ -626,8 +867,6 @@ def _execution_check(
 ) -> CheckResult:
     status = result.status
     evidence = "\n".join(part for part in (result.stderr, result.stdout) if part)
-    if status is Status.FAIL and MISSING_DEPENDENCY_PATTERN.search(evidence):
-        status = Status.BLOCKED
     severity = (
         Severity.INFO
         if status is Status.PASS
@@ -649,11 +888,19 @@ def _execution_check(
         severity,
         True,
         message,
+        command=result.command,
+        execution_context=result.execution_context,
     )
 
 
 def _blocked(
-    asset: HarnessAsset, check_id: str, profile: str, message: str
+    asset: HarnessAsset,
+    check_id: str,
+    profile: str,
+    message: str,
+    *,
+    command: Sequence[str] = (),
+    execution_context: str | None = None,
 ) -> CheckResult:
     return CheckResult(
         asset.asset_id,
@@ -663,11 +910,18 @@ def _blocked(
         Severity.WARNING,
         True,
         message,
+        command=command,
+        execution_context=execution_context,
     )
 
 
 def _failed(
-    asset: HarnessAsset, check_id: str, profile: str, message: str
+    asset: HarnessAsset,
+    check_id: str,
+    profile: str,
+    message: str,
+    *,
+    execution_context: str | None = None,
 ) -> CheckResult:
     return CheckResult(
         asset.asset_id,
@@ -677,11 +931,17 @@ def _failed(
         Severity.ERROR,
         True,
         message,
+        execution_context=execution_context,
     )
 
 
 def _not_applicable(
-    asset: HarnessAsset, check_id: str, profile: str, message: str
+    asset: HarnessAsset,
+    check_id: str,
+    profile: str,
+    message: str,
+    *,
+    execution_context: str | None = None,
 ) -> CheckResult:
     return CheckResult(
         asset.asset_id,
@@ -691,6 +951,7 @@ def _not_applicable(
         Severity.INFO,
         False,
         message,
+        execution_context=execution_context,
     )
 
 

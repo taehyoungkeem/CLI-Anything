@@ -42,6 +42,8 @@ def _check_sort_key(check: CheckResult) -> tuple[object, ...]:
         check.severity.value,
         check.required,
         check.message,
+        tuple(check.command),
+        check.execution_context or "",
     )
 
 
@@ -49,13 +51,20 @@ def _detail_lines(checks: Iterable[CheckResult]) -> list[str]:
     ordered = sorted(checks, key=_check_sort_key)
     if not ordered:
         return ["None."]
-    return [
-        (
+    lines: list[str] = []
+    for check in ordered:
+        details = ""
+        if check.command:
+            argv = json.dumps(list(check.command), ensure_ascii=False)
+            details += f"; argv={_cell(argv)}"
+        if check.execution_context:
+            details += f"; execution={_cell(check.execution_context)}"
+        lines.append(
             f"- `{_cell(check.asset_id)}` / `{_cell(check.check_id)}` "
-            f"({_cell(check.profile)}, {check.severity.value}): {_cell(check.message)}"
+            f"({_cell(check.profile)}, {check.severity.value}): "
+            f"{_cell(check.message)}{details}"
         )
-        for check in ordered
-    ]
+    return lines
 
 
 def render_markdown(report: AuditReport) -> str:
@@ -76,6 +85,11 @@ def render_markdown(report: AuditReport) -> str:
     )
     blockers = (
         check for check in report.checks if check.status is Status.BLOCKED
+    )
+    execution_evidence = (
+        check
+        for check in report.checks
+        if check.command or check.execution_context
     )
 
     lines = [
@@ -104,6 +118,10 @@ def render_markdown(report: AuditReport) -> str:
                 for group, count in sorted(check_counts.items())
             ),
         ),
+        "",
+        "## Execution evidence",
+        "",
+        *_detail_lines(execution_evidence),
         "",
         "## Required failures",
         "",

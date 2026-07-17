@@ -1,12 +1,20 @@
 import json
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
+import audit_assets
 from audit_assets import main as audit_main
-from auditlib.execution import classify_backend, run_checked
-from auditlib.models import Status
+from auditlib.execution import (
+    ExecutionPolicy,
+    ProbeSpec,
+    classify_backend,
+    run_checked,
+)
+from auditlib.models import Asset, AuditReport, CheckResult, Severity, Status
+from auditlib.reporting import render_json, render_markdown
 
 
 def _write(path: Path, content: str = "") -> None:
@@ -75,12 +83,65 @@ def _cli_args(
     ]
 
 
-def test_timeout_is_reported_as_fail_not_pass(tmp_path):
-    result = run_checked(
-        [sys.executable, "-c", "import time; time.sleep(1)"],
-        timeout=0.01,
-        env_allowlist=(),
+def _allowed_probe(
+    command,
+    *,
+    asset_id="harness:fixture",
+    required_environment=(),
+    required_services=(),
+):
+    probe = ProbeSpec(
+        asset_id=asset_id,
+        probe_id="fixture-probe",
+        argv=tuple(str(part) for part in command),
+        read_only=True,
+        required_executables=(str(command[0]),),
+        required_environment=tuple(required_environment),
+        required_services=tuple(required_services),
     )
+    policy = ExecutionPolicy.unisolated(
+        selected_asset_ids=(asset_id,),
+        allowed_probes=(probe,),
+    )
+    return probe, policy
+
+
+def _run_allowed(command, *, timeout=1, environment=()):
+    probe, policy = _allowed_probe(command)
+    return run_checked(
+        command,
+        timeout=timeout,
+        env_allowlist=environment,
+        policy=policy,
+        probe=probe,
+    )
+
+
+def _policy_file(tmp_path, backend_probes=None):
+    path = tmp_path / "audit-policy.json"
+    path.write_text(
+        json.dumps(
+            {
+                "provider_extensions": {},
+                "timeout_seconds": 2,
+                "unsafe_actions": [
+                    "send",
+                    "publish",
+                    "delete",
+                    "deploy",
+                    "purchase",
+                ],
+                "backend_probes": backend_probes or {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_timeout_is_reported_as_fail_not_pass(tmp_path):
+    command = [sys.executable, "-c", "import time; time.sleep(1)"]
+    result = _run_allowed(command, timeout=0.01)
 
     assert result.status is Status.FAIL
     assert result.exit_code is None
@@ -89,8 +150,16 @@ def test_timeout_is_reported_as_fail_not_pass(tmp_path):
 
 def test_missing_executable_is_blocked(tmp_path):
     missing = tmp_path / "missing-audit-executable"
+    command = [str(missing)]
+    probe, policy = _allowed_probe(command)
 
-    result = run_checked([str(missing)], timeout=1, env_allowlist=())
+    result = run_checked(
+        command,
+        timeout=1,
+        env_allowlist=(),
+        policy=policy,
+        probe=probe,
+    )
 
     assert result.status is Status.BLOCKED
     assert result.exit_code is None
@@ -101,14 +170,21 @@ def test_secret_shaped_environment_values_are_redacted(tmp_path, monkeypatch):
     secret = "audit-password-value-123"
     monkeypatch.setenv("AUDIT_PASSWORD", secret)
 
+    command = [
+        sys.executable,
+        "-c",
+        "import os; print('password=' + os.environ['AUDIT_PASSWORD'])",
+    ]
+    probe, policy = _allowed_probe(
+        command,
+        required_environment=("AUDIT_PASSWORD",),
+    )
     result = run_checked(
-        [
-            sys.executable,
-            "-c",
-            "import os; print('password=' + os.environ['AUDIT_PASSWORD'])",
-        ],
+        command,
         timeout=1,
         env_allowlist=("AUDIT_PASSWORD",),
+        policy=policy,
+        probe=probe,
     )
 
     assert result.status is Status.PASS
@@ -119,31 +195,87 @@ def test_secret_shaped_environment_values_are_redacted(tmp_path, monkeypatch):
 def test_short_secret_environment_value_is_redacted_without_a_label(monkeypatch):
     monkeypatch.setenv("AUDIT_TOKEN", "abc")
 
+    command = [
+        sys.executable,
+        "-c",
+        "import os; print(os.environ['AUDIT_TOKEN'])",
+    ]
+    probe, policy = _allowed_probe(
+        command,
+        required_environment=("AUDIT_TOKEN",),
+    )
     result = run_checked(
-        [
-            sys.executable,
-            "-c",
-            "import os; print(os.environ['AUDIT_TOKEN'])",
-        ],
+        command,
         timeout=1,
         env_allowlist=("AUDIT_TOKEN",),
+        policy=policy,
+        probe=probe,
     )
 
     assert result.stdout == "[REDACTED]\n"
 
 
+def test_secret_argv_never_appears_in_json_or_markdown(monkeypatch):
+    secret = "report-token-value"
+    monkeypatch.setenv("AUDIT_TOKEN", secret)
+    command = [
+        sys.executable,
+        "-c",
+        "import sys; print(sys.argv[-1])",
+        "--token",
+        secret,
+    ]
+    probe, policy = _allowed_probe(
+        command,
+        required_environment=("AUDIT_TOKEN",),
+    )
+    result = run_checked(
+        command,
+        timeout=1,
+        env_allowlist=("AUDIT_TOKEN",),
+        policy=policy,
+        probe=probe,
+    )
+    check = CheckResult(
+        "harness:fixture",
+        "backend-availability",
+        "backend",
+        result.status,
+        Severity.INFO,
+        True,
+        result.message + "; output=" + result.stdout,
+        command=result.command,
+        execution_context=result.execution_context,
+    )
+    report = AuditReport(
+        [Asset("harness:fixture", "harness", "/tmp/fixture", "repository")],
+        [check],
+    )
+
+    json_report = render_json(report)
+    markdown_report = render_markdown(report)
+
+    assert secret not in json_report
+    assert secret not in markdown_report
+    assert result.command[-1] == "[REDACTED]"
+
+
 def test_unsafe_action_command_is_refused(tmp_path):
     marker = tmp_path / "unsafe-command-ran"
+    command = [
+        sys.executable,
+        "-c",
+        "from pathlib import Path; import sys; Path(sys.argv[1]).touch()",
+        str(marker),
+        "publish",
+    ]
+    probe, policy = _allowed_probe(command)
     result = run_checked(
-        [
-            sys.executable,
-            "-c",
-            "from pathlib import Path; import sys; Path(sys.argv[1]).touch()",
-            str(marker),
-            "publish",
-        ],
+        command,
         timeout=1,
         env_allowlist=(),
+        policy=policy,
+        probe=probe,
     )
 
     assert result.status is Status.BLOCKED
@@ -152,15 +284,12 @@ def test_unsafe_action_command_is_refused(tmp_path):
 
 
 def test_success_captures_exit_code_duration_and_bounded_output(tmp_path):
-    result = run_checked(
-        [
-            sys.executable,
-            "-c",
-            "import sys; print('x' * 9000); print('y' * 9000, file=sys.stderr)",
-        ],
-        timeout=1,
-        env_allowlist=(),
-    )
+    command = [
+        sys.executable,
+        "-c",
+        "import sys; print('x' * 9000); print('y' * 9000, file=sys.stderr)",
+    ]
+    result = _run_allowed(command)
 
     assert result.status is Status.PASS
     assert result.exit_code == 0
@@ -171,27 +300,102 @@ def test_success_captures_exit_code_duration_and_bounded_output(tmp_path):
     assert result.stderr.endswith("[truncated]")
 
 
-def test_missing_backend_requirements_are_blocked_without_secret_values():
+def test_default_execution_policy_blocks_dynamic_code_before_spawn(tmp_path):
+    marker = tmp_path / "default-policy-spawned"
+    command = [
+        sys.executable,
+        "-c",
+        "from pathlib import Path; import sys; Path(sys.argv[1]).touch()",
+        str(marker),
+    ]
+
+    result = run_checked(command, timeout=1, env_allowlist=())
+
+    assert result.status is Status.BLOCKED
+    assert result.execution_context == "blocked/no-verified-sandbox"
+    assert "verified execution backend" in result.message
+    assert not marker.exists()
+
+
+def test_timeout_kills_grandchild_process_group_before_marker_write(tmp_path):
+    marker = tmp_path / "grandchild-survived"
+    grandchild = (
+        "import sys,time; from pathlib import Path; "
+        "time.sleep(0.4); Path(sys.argv[1]).touch()"
+    )
+    parent = (
+        "import subprocess,sys,time; "
+        "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]]); "
+        "time.sleep(10)"
+    )
+    command = [sys.executable, "-c", parent, grandchild, str(marker)]
+
+    result = _run_allowed(command, timeout=0.05)
+    time.sleep(0.6)
+
+    assert result.status is Status.FAIL
+    assert "timed out" in result.message
+    assert not marker.exists()
+
+
+def test_dual_noisy_streams_are_drained_without_deadlock_and_bounded():
+    command = [
+        sys.executable,
+        "-c",
+        "import os; os.write(1, b'x' * 1048576); os.write(2, b'y' * 1048576)",
+    ]
+
+    result = _run_allowed(command, timeout=2)
+
+    assert result.status is Status.PASS
+    assert len(result.stdout.encode("utf-8")) <= 8 * 1024
+    assert len(result.stderr.encode("utf-8")) <= 8 * 1024
+    assert result.stdout.endswith("[truncated]")
+    assert result.stderr.endswith("[truncated]")
+
+
+def test_started_nonzero_process_stays_fail_despite_dependency_phrases():
+    command = [
+        sys.executable,
+        "-c",
+        "import sys; print('dependency not installed', file=sys.stderr); sys.exit(7)",
+    ]
+
+    result = _run_allowed(command)
+
+    assert result.status is Status.FAIL
+    assert result.exit_code == 7
+    assert result.started is True
+
+
+def test_backend_is_blocked_without_an_allowed_execution_backend():
+    command = (sys.executable, "-c", "print('safe')")
+    probe = ProbeSpec(
+        asset_id="harness:demo",
+        probe_id="status",
+        argv=command,
+        read_only=True,
+        required_executables=(sys.executable,),
+    )
     classification = classify_backend(
-        applications={"Demo App": False},
-        services={"Demo API": False},
-        credentials=("DEMO_API_TOKEN",),
-        environ={"DEMO_API_TOKEN": ""},
-        probe_available=True,
+        probe=probe,
+        policy=ExecutionPolicy(),
+        env_allowlist=(),
     )
 
     assert classification.status is Status.BLOCKED
-    assert "Demo App" in classification.message
-    assert "Demo API" in classification.message
-    assert "DEMO_API_TOKEN" in classification.message
+    assert "verified execution backend" in classification.message
 
 
 def test_backend_without_an_explicit_read_only_probe_is_blocked():
+    policy = ExecutionPolicy.unisolated(
+        selected_asset_ids=("harness:demo",),
+        allowed_probes=(),
+    )
     classification = classify_backend(
-        applications={"Demo App": True},
-        services={"Demo API": True},
-        credentials=(),
-        probe_available=False,
+        probe=None,
+        policy=policy,
+        env_allowlist=(),
     )
 
     assert classification.status is Status.BLOCKED
@@ -234,6 +438,29 @@ def test_static_cli_audits_assets_and_writes_deterministic_reports(tmp_path):
     assert first_markdown.read_bytes() == second_markdown.read_bytes()
 
 
+def test_cli_rejects_same_resolved_output_before_writing(tmp_path):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    _skill(repo_root)
+    codex_home.mkdir()
+    destination = tmp_path / "reports" / "audit"
+    equivalent = destination.parent / "." / destination.name
+
+    with pytest.raises(SystemExit) as error:
+        audit_main(
+            _cli_args(
+                repo_root,
+                codex_home,
+                "static",
+                destination,
+                equivalent,
+            )
+        )
+
+    assert error.value.code == 2
+    assert not destination.exists()
+
+
 def test_backend_cli_requires_an_explicit_selection(tmp_path):
     repo_root = tmp_path / "repo"
     codex_home = tmp_path / "codex"
@@ -254,7 +481,7 @@ def test_backend_cli_requires_an_explicit_selection(tmp_path):
     assert error.value.code == 2
 
 
-def test_offline_cli_adds_compilation_and_offline_test_checks(tmp_path):
+def test_offline_cli_is_blocked_before_spawn_by_default(tmp_path):
     repo_root = tmp_path / "repo"
     codex_home = tmp_path / "codex"
     _harness(repo_root)
@@ -275,8 +502,152 @@ def test_offline_cli_adds_compilation_and_offline_test_checks(tmp_path):
         check["check_id"]: check
         for check in json.loads(json_out.read_text(encoding="utf-8"))["checks"]
     }
+    assert checks["offline-compile"]["status"] == "BLOCKED"
+    assert checks["offline-tests"]["status"] == "BLOCKED"
+
+
+@pytest.mark.parametrize(
+    "test_source",
+    [
+        "import requests\n\ndef test_remote_alias():\n    requests.post()\n",
+        (
+            "from pathlib import Path\n\n"
+            "def test_dynamic(marker=MARKER):\n"
+            "    getattr(Path(marker), 'touch')()\n"
+        ),
+        (
+            "from pathlib import Path as P\n\n"
+            "def test_alias(marker=MARKER):\n"
+            "    P(marker).touch()\n"
+        ),
+    ],
+)
+def test_default_policy_blocks_unrecognized_code_patterns_before_spawn(
+    tmp_path, test_source
+):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    harness = _harness(repo_root)
+    marker = tmp_path / "arbitrary-code-ran"
+    rendered_source = test_source.replace("MARKER", repr(str(marker)))
+    _write(
+        harness / "cli_anything" / "demo" / "tests" / "test_core.py",
+        rendered_source,
+    )
+    _write(
+        harness / "requests.py",
+        "from pathlib import Path\n"
+        f"def post():\n    Path({str(marker)!r}).touch()\n",
+    )
+    codex_home.mkdir()
+    json_out = tmp_path / "audit.json"
+    args = _cli_args(
+        repo_root,
+        codex_home,
+        "offline",
+        json_out,
+        tmp_path / "audit.md",
+    )
+    args.extend(["--select", "harness:demo"])
+
+    audit_main(args)
+
+    checks = json.loads(json_out.read_text(encoding="utf-8"))["checks"]
+    offline = next(check for check in checks if check["check_id"] == "offline-tests")
+    assert offline["status"] == "BLOCKED"
+    assert not marker.exists()
+
+
+def test_unisolated_offline_execution_requires_selection(tmp_path):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    _harness(repo_root)
+    codex_home.mkdir()
+    args = _cli_args(
+        repo_root,
+        codex_home,
+        "offline",
+        tmp_path / "audit.json",
+        tmp_path / "audit.md",
+    )
+    args.append("--allow-unisolated-execution")
+
+    with pytest.raises(SystemExit) as error:
+        audit_main(args)
+
+    assert error.value.code == 2
+
+
+def test_explicit_unisolated_offline_checks_are_labeled_and_structured(tmp_path):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    _harness(repo_root)
+    codex_home.mkdir()
+    json_out = tmp_path / "audit.json"
+    args = _cli_args(
+        repo_root,
+        codex_home,
+        "offline",
+        json_out,
+        tmp_path / "audit.md",
+    )
+    args.extend(
+        [
+            "--select",
+            "harness:demo",
+            "--allow-unisolated-execution",
+        ]
+    )
+
+    assert audit_main(args) == 0
+
+    checks = {
+        check["check_id"]: check
+        for check in json.loads(json_out.read_text(encoding="utf-8"))["checks"]
+    }
     assert checks["offline-compile"]["status"] == "PASS"
     assert checks["offline-tests"]["status"] == "PASS"
+    assert checks["offline-compile"]["execution_context"] == (
+        "unisolated/user-trusted"
+    )
+    assert checks["offline-compile"]["command"][:3] == [
+        sys.executable,
+        "-m",
+        "compileall",
+    ]
+
+
+def test_started_offline_failure_is_not_downgraded_to_blocked(tmp_path):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    harness = _harness(repo_root)
+    _write(
+        harness / "cli_anything" / "demo" / "tests" / "test_core.py",
+        "def test_core():\n    raise RuntimeError('dependency not installed')\n",
+    )
+    codex_home.mkdir()
+    json_out = tmp_path / "audit.json"
+    args = _cli_args(
+        repo_root,
+        codex_home,
+        "offline",
+        json_out,
+        tmp_path / "audit.md",
+    )
+    args.extend(
+        [
+            "--select",
+            "harness:demo",
+            "--allow-unisolated-execution",
+        ]
+    )
+
+    assert audit_main(args) == 1
+
+    checks = json.loads(json_out.read_text(encoding="utf-8"))["checks"]
+    offline = next(check for check in checks if check["check_id"] == "offline-tests")
+    assert offline["status"] == "FAIL"
+    assert offline["execution_context"] == "unisolated/user-trusted"
 
 
 def test_offline_cli_refuses_unsafe_test_action_declarations(tmp_path):
@@ -331,6 +702,199 @@ def test_backend_cli_keeps_an_undeclared_probe_blocked(tmp_path):
     backend = next(check for check in checks if check["check_id"] == "backend-availability")
     assert backend["status"] == "BLOCKED"
     assert "read-only probe" in backend["message"]
+
+
+def test_backend_cli_runs_exact_selected_read_only_probe_when_user_trusted(
+    tmp_path, monkeypatch
+):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    _harness(repo_root)
+    codex_home.mkdir()
+    command = [sys.executable, "-c", "print('backend-ready')"]
+    policy_path = _policy_file(
+        tmp_path,
+        {
+            "harness:demo": {
+                "probe_id": "fixture-status",
+                "argv": command,
+                "read_only": True,
+                "required_executables": [sys.executable],
+                "required_environment": [],
+                "required_applications": [],
+                "required_services": [],
+            }
+        },
+    )
+    monkeypatch.setattr(audit_assets, "POLICY_PATH", policy_path)
+    json_out = tmp_path / "audit.json"
+    args = _cli_args(
+        repo_root,
+        codex_home,
+        "backend",
+        json_out,
+        tmp_path / "audit.md",
+    )
+    args.extend(
+        [
+            "--select",
+            "harness:demo",
+            "--allow-unisolated-execution",
+        ]
+    )
+
+    assert audit_main(args) == 0
+
+    checks = json.loads(json_out.read_text(encoding="utf-8"))["checks"]
+    backend = next(check for check in checks if check["check_id"] == "backend-availability")
+    assert backend["status"] == "PASS"
+    assert backend["command"] == command
+    assert backend["execution_context"] == "unisolated/user-trusted"
+    assert "backend-ready" in backend["message"]
+
+
+def test_declared_backend_probe_stays_blocked_without_execution_opt_in(
+    tmp_path, monkeypatch
+):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    _harness(repo_root)
+    codex_home.mkdir()
+    marker = tmp_path / "backend-probe-ran"
+    command = [
+        sys.executable,
+        "-c",
+        "from pathlib import Path; import sys; Path(sys.argv[1]).touch()",
+        str(marker),
+    ]
+    policy_path = _policy_file(
+        tmp_path,
+        {
+            "harness:demo": {
+                "probe_id": "fixture-status",
+                "argv": command,
+                "read_only": True,
+                "required_executables": [sys.executable],
+            }
+        },
+    )
+    monkeypatch.setattr(audit_assets, "POLICY_PATH", policy_path)
+    json_out = tmp_path / "audit.json"
+    args = _cli_args(
+        repo_root,
+        codex_home,
+        "backend",
+        json_out,
+        tmp_path / "audit.md",
+    )
+    args.extend(["--select", "harness:demo"])
+
+    audit_main(args)
+
+    checks = json.loads(json_out.read_text(encoding="utf-8"))["checks"]
+    backend = next(check for check in checks if check["check_id"] == "backend-availability")
+    assert backend["status"] == "BLOCKED"
+    assert backend["execution_context"] == "blocked/no-verified-sandbox"
+    assert not marker.exists()
+
+
+def test_backend_probe_missing_structured_requirements_is_blocked(tmp_path):
+    missing = str(tmp_path / "missing-app")
+    probe = ProbeSpec(
+        asset_id="harness:demo",
+        probe_id="status",
+        argv=(missing, "status"),
+        read_only=True,
+        required_executables=(missing,),
+        required_environment=("DEMO_API_TOKEN",),
+        required_applications=("Demo App",),
+        required_services=("Demo API",),
+    )
+    policy = ExecutionPolicy.unisolated(
+        selected_asset_ids=("harness:demo",),
+        allowed_probes=(probe,),
+        available_applications={"Demo App": False},
+        available_services={"Demo API": False},
+    )
+
+    classification = classify_backend(
+        probe=probe,
+        policy=policy,
+        env_allowlist={},
+    )
+
+    assert classification.status is Status.BLOCKED
+    assert missing in classification.message
+    assert "DEMO_API_TOKEN" in classification.message
+    assert "Demo App" in classification.message
+    assert "Demo API" in classification.message
+
+
+def test_backend_probe_must_be_read_only_selected_and_exact(tmp_path):
+    marker = tmp_path / "mismatched-probe-ran"
+    declared = [sys.executable, "-c", "print('declared')"]
+    requested = [
+        sys.executable,
+        "-c",
+        "from pathlib import Path; import sys; Path(sys.argv[1]).touch()",
+        str(marker),
+    ]
+    probe = ProbeSpec(
+        asset_id="harness:demo",
+        probe_id="status",
+        argv=tuple(declared),
+        read_only=True,
+        required_executables=(sys.executable,),
+    )
+    policy = ExecutionPolicy.unisolated(
+        selected_asset_ids=("harness:demo",),
+        allowed_probes=(probe,),
+    )
+
+    result = run_checked(
+        requested,
+        timeout=1,
+        env_allowlist=(),
+        policy=policy,
+        probe=probe,
+    )
+
+    assert result.status is Status.BLOCKED
+    assert "exactly match" in result.message
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize(
+    ("read_only", "selected_assets", "message"),
+    [
+        (False, ("harness:demo",), "not declared read-only"),
+        (True, (), "not explicitly selected"),
+    ],
+)
+def test_backend_probe_requires_read_only_declaration_and_selection(
+    read_only, selected_assets, message
+):
+    command = (sys.executable, "-c", "print('safe')")
+    probe = ProbeSpec(
+        asset_id="harness:demo",
+        probe_id="status",
+        argv=command,
+        read_only=read_only,
+        required_executables=(sys.executable,),
+    )
+    policy = ExecutionPolicy.unisolated(
+        selected_asset_ids=selected_assets,
+        allowed_probes=(probe,),
+    )
+
+    classification = classify_backend(
+        probe=probe,
+        policy=policy,
+        env_allowlist=(),
+    )
+
+    assert classification.status is Status.BLOCKED
+    assert message in classification.message
 
 
 def test_backend_cli_names_missing_environ_get_credentials(tmp_path):
@@ -391,10 +955,18 @@ def test_backend_cli_blocks_unsafe_click_action_declarations(tmp_path):
     assert "unsafe action publish" in safety["message"]
 
 
-def test_installed_cli_records_install_and_forced_command_checks(tmp_path):
+def test_installed_cli_default_policy_blocks_setup_before_spawn(tmp_path):
     repo_root = tmp_path / "repo"
     codex_home = tmp_path / "codex"
-    _harness(repo_root)
+    harness = _harness(repo_root)
+    marker = tmp_path / "setup-executed"
+    setup_path = harness / "setup.py"
+    setup_path.write_text(
+        "from pathlib import Path\n"
+        f"Path({str(marker)!r}).touch()\n"
+        + setup_path.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
     codex_home.mkdir()
     json_out = tmp_path / "audit.json"
     args = _cli_args(
@@ -412,10 +984,17 @@ def test_installed_cli_records_install_and_forced_command_checks(tmp_path):
         check["check_id"]: check
         for check in json.loads(json_out.read_text(encoding="utf-8"))["checks"]
     }
-    assert "editable-install" in checks
-    assert "installed-console-command" in checks
-    if checks["editable-install"]["status"] == "BLOCKED":
-        assert checks["installed-console-command"]["status"] == "BLOCKED"
+    assert checks["editable-install"]["status"] == "BLOCKED"
+    assert checks["installed-console-command"]["status"] == "BLOCKED"
+    assert checks["editable-install"]["execution_context"] == (
+        "blocked/no-verified-sandbox"
+    )
+    assert checks["editable-install"]["command"][1:4] == [
+        "-m",
+        "pip",
+        "install",
+    ]
+    assert not marker.exists()
 
 
 def test_ci_runs_audit_tests_and_always_uploads_static_reports():
@@ -427,6 +1006,8 @@ def test_ci_runs_audit_tests_and_always_uploads_static_reports():
     assert "requirements-audit.txt" in text
     assert "-m pytest .github/scripts/tests" in text
     assert "audit_assets.py" in text
-    assert "continue-on-error: true" in text
+    assert "continue-on-error" not in text
+    assert "--mode static" in text
+    assert "--allow-unisolated-execution" not in text
     assert "if: always()" in text
     assert "actions/upload-artifact@v4" in text

@@ -31,7 +31,6 @@ jobs:
         run: python -m pytest .github/scripts/tests -q -p no:cacheprovider
 
       - name: Run static asset audit
-        continue-on-error: true
         run: |
           mkdir -p audit-artifacts
           python .github/scripts/audit_assets.py \

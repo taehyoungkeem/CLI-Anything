@@ -54,12 +54,19 @@ class CheckResult:
     severity: Severity
     required: bool
     message: str
+    command: Sequence[str] = ()
+    execution_context: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "command", tuple(str(part) for part in self.command))
 
     def to_dict(self) -> dict[str, object]:
         """Return a JSON-ready representation with stable key order."""
         return {
             "asset_id": self.asset_id,
             "check_id": self.check_id,
+            "command": list(self.command),
+            "execution_context": self.execution_context,
             "message": self.message,
             "profile": self.profile,
             "required": self.required,
@@ -122,6 +129,8 @@ class AuditReport:
                 check.severity.value,
                 check.required,
                 check.message,
+                tuple(check.command),
+                check.execution_context or "",
             ),
         )
         return {

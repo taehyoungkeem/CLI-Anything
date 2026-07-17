@@ -29,6 +29,32 @@ def test_blocked_is_never_rendered_as_pass():
     assert "BLOCKED" in render_markdown(report)
 
 
+def test_execution_argv_and_context_are_structured_in_both_reports():
+    check = CheckResult(
+        "harness:a",
+        "offline-tests",
+        "offline",
+        Status.PASS,
+        Severity.INFO,
+        True,
+        "completed",
+        command=("python", "-m", "pytest", "[REDACTED]"),
+        execution_context="unisolated/user-trusted",
+    )
+    report = AuditReport(
+        assets=[Asset("harness:a", "harness", "/tmp/a", "repository")],
+        checks=[check],
+    )
+
+    payload = report.to_dict()["checks"][0]
+    markdown = render_markdown(report)
+
+    assert payload["command"] == ["python", "-m", "pytest", "[REDACTED]"]
+    assert payload["execution_context"] == "unisolated/user-trusted"
+    assert '["python", "-m", "pytest", "[REDACTED]"]' in markdown
+    assert "unisolated/user-trusted" in markdown
+
+
 def test_json_is_stable_regardless_of_input_order():
     a = Asset("skill:a", "skill", "/tmp/a", "personal")
     b = Asset("skill:b", "skill", "/tmp/b", "personal")

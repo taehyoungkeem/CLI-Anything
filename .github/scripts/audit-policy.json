@@ -1,4 +1,5 @@
 {
+  "backend_probes": {},
   "provider_extensions": {
     "figma": [
       "disable-model-invocation"

@@ -1,15 +1,19 @@
-"""Bounded, redacted subprocess execution for audit checks.
+"""Fail-closed, bounded subprocess execution for audit checks.
 
-Only explicitly allowlisted environment entries reach child processes.  The
-executor never invokes a shell and rejects commands containing remote-action
-verbs before process creation.
+Python's standard library does not provide a portable filesystem and network
+sandbox.  The default policy therefore blocks before spawning.  An explicit
+unisolated policy can authorize only an exact, audit-owned read-only probe for
+an explicitly selected asset.
 """
 
 from __future__ import annotations
 
 import os
 import re
+import shutil
+import signal
 import subprocess
+import threading
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -21,6 +25,8 @@ MAX_OUTPUT_BYTES = 8 * 1024
 UNSAFE_ACTIONS = frozenset({"send", "publish", "delete", "deploy", "purchase"})
 REDACTION_MARKER = "[REDACTED]"
 TRUNCATION_MARKER = "[truncated]"
+BLOCKED_CONTEXT = "blocked/no-verified-sandbox"
+UNISOLATED_CONTEXT = "unisolated/user-trusted"
 
 _SENSITIVE_LABEL = (
     r"(?:[a-z0-9.-]+[_-])?"
@@ -49,6 +55,100 @@ _UNSAFE_ACTION = re.compile(
 
 
 @dataclass(frozen=True)
+class ProbeSpec:
+    """One exact audit-owned read-only command and its prerequisites."""
+
+    asset_id: str
+    probe_id: str
+    argv: tuple[str, ...]
+    read_only: bool
+    required_executables: tuple[str, ...] = ()
+    required_environment: tuple[str, ...] = ()
+    required_applications: tuple[str, ...] = ()
+    required_services: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "argv", tuple(str(part) for part in self.argv))
+        object.__setattr__(
+            self,
+            "required_executables",
+            tuple(str(item) for item in self.required_executables),
+        )
+        object.__setattr__(
+            self,
+            "required_environment",
+            tuple(str(item) for item in self.required_environment),
+        )
+        object.__setattr__(
+            self,
+            "required_applications",
+            tuple(str(item) for item in self.required_applications),
+        )
+        object.__setattr__(
+            self,
+            "required_services",
+            tuple(str(item) for item in self.required_services),
+        )
+        if not self.asset_id or not self.probe_id or not self.argv:
+            raise ValueError("probe requires asset_id, probe_id, and argv")
+
+
+@dataclass(frozen=True)
+class ExecutionPolicy:
+    """Explicit authorization boundary for executable audit tiers."""
+
+    execution_backend: str = "blocked"
+    selected_asset_ids: tuple[str, ...] = ()
+    allowed_probes: tuple[ProbeSpec, ...] = ()
+    available_applications: tuple[tuple[str, bool], ...] = ()
+    available_services: tuple[tuple[str, bool], ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "selected_asset_ids",
+            tuple(dict.fromkeys(str(item) for item in self.selected_asset_ids)),
+        )
+        object.__setattr__(self, "allowed_probes", tuple(self.allowed_probes))
+        object.__setattr__(
+            self,
+            "available_applications",
+            tuple(sorted((str(name), bool(value)) for name, value in self.available_applications)),
+        )
+        object.__setattr__(
+            self,
+            "available_services",
+            tuple(sorted((str(name), bool(value)) for name, value in self.available_services)),
+        )
+        if self.execution_backend not in {"blocked", "unisolated"}:
+            raise ValueError(f"unsupported execution backend: {self.execution_backend}")
+
+    @classmethod
+    def unisolated(
+        cls,
+        *,
+        selected_asset_ids: Iterable[str],
+        allowed_probes: Iterable[ProbeSpec],
+        available_applications: Mapping[str, bool] | None = None,
+        available_services: Mapping[str, bool] | None = None,
+    ) -> "ExecutionPolicy":
+        """Create explicit user-trusted authorization without claiming isolation."""
+        return cls(
+            execution_backend="unisolated",
+            selected_asset_ids=tuple(selected_asset_ids),
+            allowed_probes=tuple(allowed_probes),
+            available_applications=tuple((available_applications or {}).items()),
+            available_services=tuple((available_services or {}).items()),
+        )
+
+    @property
+    def execution_context(self) -> str:
+        if self.execution_backend == "unisolated":
+            return UNISOLATED_CONTEXT
+        return BLOCKED_CONTEXT
+
+
+@dataclass(frozen=True)
 class ExecutionResult:
     """Captured evidence from one attempted subprocess check."""
 
@@ -59,14 +159,18 @@ class ExecutionResult:
     stdout: str
     stderr: str
     message: str
+    execution_context: str
+    started: bool
 
     def to_dict(self) -> dict[str, object]:
         """Return a deterministic JSON-ready record."""
         return {
             "command": list(self.command),
             "duration_seconds": self.duration_seconds,
+            "execution_context": self.execution_context,
             "exit_code": self.exit_code,
             "message": self.message,
+            "started": self.started,
             "status": self.status.value,
             "stderr": self.stderr,
             "stdout": self.stdout,
@@ -84,53 +188,66 @@ class BackendClassification:
     missing_credentials: tuple[str, ...] = ()
 
 
+class _BoundedStream:
+    """Drain a pipe completely while retaining at most the evidence byte cap."""
+
+    def __init__(self) -> None:
+        self.data = bytearray()
+        self.truncated = False
+
+    def drain(self, stream) -> None:
+        try:
+            while True:
+                chunk = stream.read(4096)
+                if not chunk:
+                    return
+                available = MAX_OUTPUT_BYTES - len(self.data)
+                if available > 0:
+                    self.data.extend(chunk[:available])
+                if len(chunk) > available:
+                    self.truncated = True
+        finally:
+            stream.close()
+
+    def render(self, secret_values: Iterable[str]) -> str:
+        text = bytes(self.data).decode("utf-8", errors="replace")
+        redacted = _redact_text(text, secret_values)
+        if self.truncated:
+            return _with_truncation_marker(redacted)
+        return _bounded_text(redacted)
+
+
 def classify_backend(
     *,
-    applications: Mapping[str, bool] | None = None,
-    services: Mapping[str, bool] | None = None,
-    credentials: Iterable[str] = (),
-    environ: Mapping[str, str] | None = None,
-    probe_available: bool = False,
+    probe: ProbeSpec | None,
+    policy: ExecutionPolicy,
+    env_allowlist: Iterable[str] | Mapping[str, str] = (),
 ) -> BackendClassification:
-    """Classify missing backend requirements without exposing credential values.
+    """Classify exact probe prerequisites without executing the probe."""
+    if probe is None:
+        return BackendClassification(
+            status=Status.BLOCKED,
+            message="backend blocked; no explicit read-only probe is available",
+        )
 
-    Callers provide already-observed application and service availability.  A
-    backend cannot pass unless it also declares an explicit read-only probe.
-    """
-    application_state = applications or {}
-    service_state = services or {}
-    environment = os.environ if environ is None else environ
-    missing_applications = tuple(
-        sorted(name for name, available in application_state.items() if not available)
+    environment = _allowlisted_environment(env_allowlist)
+    reasons, missing_apps, missing_services, missing_credentials = (
+        _probe_blockers(probe, policy, environment, require_read_only=True)
     )
-    missing_services = tuple(
-        sorted(name for name, available in service_state.items() if not available)
-    )
-    missing_credentials = tuple(
-        sorted(name for name in credentials if not environment.get(name))
-    )
-
-    reasons: list[str] = []
-    if missing_applications:
-        reasons.append("applications: " + ", ".join(missing_applications))
-    if missing_services:
-        reasons.append("services: " + ", ".join(missing_services))
-    if missing_credentials:
-        reasons.append("credentials: " + ", ".join(missing_credentials))
-    if not probe_available:
-        reasons.append("no explicit read-only probe is available")
-
     if reasons:
         return BackendClassification(
             status=Status.BLOCKED,
             message="backend blocked; " + "; ".join(reasons),
-            missing_applications=missing_applications,
+            missing_applications=missing_apps,
             missing_services=missing_services,
             missing_credentials=missing_credentials,
         )
     return BackendClassification(
         status=Status.PASS,
-        message="backend requirements and explicit read-only probe are available",
+        message=(
+            "exact read-only probe is authorized by "
+            f"{policy.execution_context}"
+        ),
     )
 
 
@@ -138,9 +255,14 @@ def run_checked(
     command: Sequence[str | os.PathLike[str]],
     timeout: float,
     env_allowlist: Iterable[str] | Mapping[str, str],
+    *,
+    policy: ExecutionPolicy | None = None,
+    probe: ProbeSpec | None = None,
+    require_read_only: bool = False,
 ) -> ExecutionResult:
-    """Run one command without a shell and return bounded, redacted evidence."""
+    """Run one exact authorized probe with bounded, redacted evidence."""
     command_parts = _normalise_command(command)
+    execution_policy = policy or ExecutionPolicy()
     environment = _allowlisted_environment(env_allowlist)
     secret_values = tuple(
         value
@@ -148,68 +270,233 @@ def run_checked(
         if value and _SENSITIVE_NAME.search(name)
     )
     reported_command = _redact_command(command_parts, secret_values)
-    unsafe_action = _find_unsafe_action(command_parts)
-    if unsafe_action is not None:
-        return ExecutionResult(
+    blocked_message = _authorization_failure(
+        command_parts,
+        probe,
+        execution_policy,
+        environment,
+        require_read_only=require_read_only,
+    )
+    if blocked_message is not None:
+        return _result(
             command=reported_command,
             status=Status.BLOCKED,
-            exit_code=None,
-            duration_seconds=0.0,
-            stdout="",
-            stderr="",
-            message=f"refused unsafe action command: {unsafe_action}",
+            message=blocked_message,
+            context=execution_policy.execution_context,
+            started=False,
         )
 
-    started = time.monotonic()
+    started_at = time.monotonic()
     try:
-        completed = subprocess.run(
+        process = subprocess.Popen(
             command_parts,
             shell=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             env=environment,
-            encoding="utf-8",
-            errors="replace",
-        )
-    except subprocess.TimeoutExpired as error:
-        duration = _duration_since(started)
-        return ExecutionResult(
-            command=reported_command,
-            status=Status.FAIL,
-            exit_code=None,
-            duration_seconds=duration,
-            stdout=_evidence(error.stdout, secret_values),
-            stderr=_evidence(error.stderr, secret_values),
-            message=f"command timed out after {timeout:g} seconds",
+            start_new_session=os.name == "posix",
+            creationflags=(
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                if os.name == "nt"
+                else 0
+            ),
         )
     except (FileNotFoundError, PermissionError, OSError) as error:
-        duration = _duration_since(started)
-        executable = _redact_text(command_parts[0], secret_values)
-        return ExecutionResult(
+        return _result(
             command=reported_command,
             status=Status.BLOCKED,
-            exit_code=None,
-            duration_seconds=duration,
-            stdout="",
+            message="executable became unavailable before process start",
+            context=execution_policy.execution_context,
+            started=False,
             stderr=_evidence(str(error), secret_values),
-            message=f"executable is not available: {executable}",
+            duration=_duration_since(started_at),
         )
 
-    status = Status.PASS if completed.returncode == 0 else Status.FAIL
-    return ExecutionResult(
-        command=reported_command,
-        status=status,
-        exit_code=completed.returncode,
-        duration_seconds=_duration_since(started),
-        stdout=_evidence(completed.stdout, secret_values),
-        stderr=_evidence(completed.stderr, secret_values),
-        message=(
-            "command completed successfully"
-            if completed.returncode == 0
-            else f"command exited with code {completed.returncode}"
+    assert process.stdout is not None
+    assert process.stderr is not None
+    stdout_buffer = _BoundedStream()
+    stderr_buffer = _BoundedStream()
+    readers = (
+        threading.Thread(
+            target=stdout_buffer.drain,
+            args=(process.stdout,),
+            name="audit-stdout-drain",
+            daemon=True,
+        ),
+        threading.Thread(
+            target=stderr_buffer.drain,
+            args=(process.stderr,),
+            name="audit-stderr-drain",
+            daemon=True,
         ),
     )
+    for reader in readers:
+        reader.start()
+
+    timed_out = False
+    wait_error: OSError | None = None
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _terminate_process_group(process)
+    except OSError as error:
+        wait_error = error
+        _terminate_process_group(process)
+    finally:
+        for reader in readers:
+            reader.join(timeout=2)
+
+    stdout = stdout_buffer.render(secret_values)
+    stderr = stderr_buffer.render(secret_values)
+    duration = _duration_since(started_at)
+    if timed_out:
+        return _result(
+            command=reported_command,
+            status=Status.FAIL,
+            message=f"command timed out after {timeout:g} seconds",
+            context=execution_policy.execution_context,
+            started=True,
+            stdout=stdout,
+            stderr=stderr,
+            duration=duration,
+        )
+    if wait_error is not None:
+        return _result(
+            command=reported_command,
+            status=Status.FAIL,
+            message="started process could not be reaped cleanly",
+            context=execution_policy.execution_context,
+            started=True,
+            stdout=stdout,
+            stderr=_bounded_text(stderr + "\n" + str(wait_error)),
+            duration=duration,
+        )
+
+    return_code = process.returncode
+    status = Status.PASS if return_code == 0 else Status.FAIL
+    return _result(
+        command=reported_command,
+        status=status,
+        message=(
+            "command completed successfully"
+            if return_code == 0
+            else f"command exited with code {return_code}"
+        ),
+        context=execution_policy.execution_context,
+        started=True,
+        exit_code=return_code,
+        stdout=stdout,
+        stderr=stderr,
+        duration=duration,
+    )
+
+
+def _result(
+    *,
+    command: tuple[str, ...],
+    status: Status,
+    message: str,
+    context: str,
+    started: bool,
+    exit_code: int | None = None,
+    stdout: str = "",
+    stderr: str = "",
+    duration: float = 0.0,
+) -> ExecutionResult:
+    return ExecutionResult(
+        command=command,
+        status=status,
+        exit_code=exit_code,
+        duration_seconds=duration,
+        stdout=stdout,
+        stderr=stderr,
+        message=message,
+        execution_context=context,
+        started=started,
+    )
+
+
+def _authorization_failure(
+    command: tuple[str, ...],
+    probe: ProbeSpec | None,
+    policy: ExecutionPolicy,
+    environment: Mapping[str, str],
+    *,
+    require_read_only: bool,
+) -> str | None:
+    if policy.execution_backend == "blocked":
+        return "no verified execution backend is available; process was not started"
+    if probe is None:
+        return "no explicit read-only ProbeSpec was declared"
+    if tuple(command) != probe.argv:
+        return "requested argv does not exactly match the declared probe"
+    reasons, _, _, _ = _probe_blockers(
+        probe,
+        policy,
+        environment,
+        require_read_only=require_read_only,
+    )
+    if reasons:
+        return "probe blocked; " + "; ".join(reasons)
+    return None
+
+
+def _probe_blockers(
+    probe: ProbeSpec,
+    policy: ExecutionPolicy,
+    environment: Mapping[str, str],
+    *,
+    require_read_only: bool,
+) -> tuple[list[str], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    reasons: list[str] = []
+    if policy.execution_backend != "unisolated":
+        reasons.append("no verified execution backend is available")
+    if probe.asset_id not in policy.selected_asset_ids:
+        reasons.append(f"asset is not explicitly selected: {probe.asset_id}")
+    if probe not in policy.allowed_probes:
+        reasons.append(f"probe is not explicitly allowed: {probe.probe_id}")
+    if require_read_only and not probe.read_only:
+        reasons.append(f"probe is not declared read-only: {probe.probe_id}")
+    unsafe_action = _find_unsafe_action(probe.argv)
+    if unsafe_action is not None:
+        reasons.append(f"refused unsafe action command: {unsafe_action}")
+
+    executable_names = tuple(dict.fromkeys((probe.argv[0], *probe.required_executables)))
+    missing_executables = tuple(
+        name
+        for name in executable_names
+        if not _executable_available(name, environment.get("PATH", ""))
+    )
+    if missing_executables:
+        reasons.append(
+            "executables not available: " + ", ".join(missing_executables)
+        )
+
+    missing_credentials = tuple(
+        sorted(name for name in probe.required_environment if not environment.get(name))
+    )
+    if missing_credentials:
+        reasons.append("credentials: " + ", ".join(missing_credentials))
+
+    applications = dict(policy.available_applications)
+    missing_applications = tuple(
+        sorted(
+            name
+            for name in probe.required_applications
+            if not applications.get(name, False)
+        )
+    )
+    if missing_applications:
+        reasons.append("applications: " + ", ".join(missing_applications))
+
+    services = dict(policy.available_services)
+    missing_services = tuple(
+        sorted(name for name in probe.required_services if not services.get(name, False))
+    )
+    if missing_services:
+        reasons.append("services: " + ", ".join(missing_services))
+    return reasons, missing_applications, missing_services, missing_credentials
 
 
 def _normalise_command(
@@ -239,12 +526,55 @@ def _allowlisted_environment(
     }
 
 
+def _executable_available(executable: str, path: str) -> bool:
+    candidate = os.path.expanduser(executable)
+    if os.path.dirname(candidate):
+        return os.path.isfile(candidate) and os.access(candidate, os.X_OK)
+    return shutil.which(candidate, path=path) is not None
+
+
 def _find_unsafe_action(command: Sequence[str]) -> str | None:
     for part in command:
         match = _UNSAFE_ACTION.search(part)
         if match is not None:
             return match.group(1).lower()
     return None
+
+
+def _terminate_process_group(process: subprocess.Popen[bytes]) -> None:
+    if os.name == "posix":
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            process.wait(timeout=0.2)
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    elif os.name == "nt":
+        try:
+            process.send_signal(getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM))
+        except (OSError, ValueError):
+            process.terminate()
+        try:
+            process.wait(timeout=0.2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+    else:
+        process.terminate()
+        try:
+            process.wait(timeout=0.2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+    try:
+        process.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=1)
 
 
 def _duration_since(started: float) -> float:
@@ -299,6 +629,15 @@ def _bounded_text(value: str) -> str:
     if len(encoded) <= MAX_OUTPUT_BYTES:
         return value
     marker = TRUNCATION_MARKER.encode("utf-8")
+    prefix = encoded[: MAX_OUTPUT_BYTES - len(marker)].decode(
+        "utf-8", errors="ignore"
+    )
+    return prefix + TRUNCATION_MARKER
+
+
+def _with_truncation_marker(value: str) -> str:
+    marker = TRUNCATION_MARKER.encode("utf-8")
+    encoded = value.encode("utf-8")
     prefix = encoded[: MAX_OUTPUT_BYTES - len(marker)].decode(
         "utf-8", errors="ignore"
     )
