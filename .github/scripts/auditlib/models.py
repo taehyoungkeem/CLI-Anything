@@ -76,7 +76,18 @@ class AuditReport:
     checks: Sequence[CheckResult]
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "assets", tuple(self.assets))
+        assets = tuple(self.assets)
+        seen: set[str] = set()
+        duplicate_ids: set[str] = set()
+        for asset in assets:
+            if asset.asset_id in seen:
+                duplicate_ids.add(asset.asset_id)
+            seen.add(asset.asset_id)
+        if duplicate_ids:
+            duplicates = ", ".join(sorted(duplicate_ids))
+            raise ValueError(f"duplicate asset IDs: {duplicates}")
+
+        object.__setattr__(self, "assets", assets)
         object.__setattr__(self, "checks", tuple(self.checks))
 
     @property
