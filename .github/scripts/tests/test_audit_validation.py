@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from auditlib.discovery import HarnessAsset, SkillAsset, hash_tree
 from auditlib.models import Severity, Status
 from auditlib.validation import (
@@ -348,7 +350,11 @@ def test_render_evidence_can_be_split_across_focused_modules_and_tests(tmp_path)
 def render(output):
     pass
 """
-    asset, package = _harness(tmp_path, source, readme=VALID_README)
+    asset, package = _harness(
+        tmp_path,
+        source,
+        readme=VALID_README + "Render image artifacts with the editor backend.\n",
+    )
     _write(package / "core" / "pipeline.py", "def render_output(path):\n    return path\n")
     _write(
         package / "utils" / "demo_backend.py",
@@ -359,8 +365,8 @@ def render(output):
     _write(
         package / "tests" / "test_render.py",
         "def test_render_writes_output(tmp_path):\n"
-        "    output = tmp_path / 'result.png'\n"
-        "    assert output.suffix == '.png'\n",
+        "    output = render_output(tmp_path / 'result.png')\n"
+        "    assert output.exists()\n",
     )
 
     by_id = {
@@ -424,3 +430,282 @@ def cli():
 
     assert by_id["json-output"].status is Status.FAIL
     assert by_id["default-repl"].status is Status.FAIL
+
+
+@pytest.mark.parametrize(
+    "backend_source",
+    [
+        "def connect():\n    raise NotImplementedError\n",
+        "def connect():\n    return NotImplemented\n",
+        "def connect():\n    return None\n",
+    ],
+)
+def test_placeholder_backend_bodies_are_blocked(tmp_path, backend_source):
+    source = VALID_CLI + """\
+
+@cli.command("render")
+def render():
+    pass
+"""
+    asset, package = _harness(
+        tmp_path,
+        source,
+        readme=VALID_README + "Render image artifacts with the editor backend.\n",
+    )
+    _write(package / "core" / "render.py", "def render_output(path):\n    return path\n")
+    _write(
+        package / "utils" / "editor_backend.py",
+        backend_source + "\ndef format_message():\n    return 'ready'\n",
+    )
+
+    result = next(
+        result
+        for result in validate_harness(asset, infer_harness_capabilities(asset))
+        if result.check_id == "render-backend"
+    )
+
+    assert result.status is Status.BLOCKED
+
+
+@pytest.mark.parametrize(
+    ("capability", "module_path", "module_source", "check_id"),
+    [
+        (
+            "project",
+            "core/project.py",
+            "def load_project(path):\n    pass\n\n"
+            "def format_message():\n    return 'ready'\n",
+            "project-behavior",
+        ),
+        (
+            "session",
+            "core/session.py",
+            "def undo():\n    pass\n\n"
+            "def format_message():\n    return 'ready'\n",
+            "session-behavior",
+        ),
+        (
+            "render_export",
+            "core/export.py",
+            "def render_output(path):\n    pass\n\n"
+            "def format_message():\n    return 'ready'\n\n"
+            "class Renderer:\n"
+            "    def describe(self):\n"
+            "        return 'ready'\n",
+            "render-export-behavior",
+        ),
+    ],
+)
+def test_placeholder_capability_modules_are_not_behavior_evidence(
+    tmp_path, capability, module_path, module_source, check_id
+):
+    if capability == "project":
+        source = VALID_CLI.replace(
+            '@click.option("--json", "use_json", is_flag=True)',
+            '@click.option("--json", "use_json", is_flag=True)\n'
+            '@click.option("--project", type=str)',
+        ).replace("def cli(ctx, use_json):", "def cli(ctx, use_json, project):")
+        readme = VALID_README + "The editor persists a project file.\n"
+    elif capability == "session":
+        source = VALID_CLI + """\
+
+@cli.command("undo")
+def undo():
+    pass
+"""
+        readme = VALID_README + "The editor supports session undo.\n"
+    else:
+        source = VALID_CLI + """\
+
+@cli.command("render")
+def render():
+    pass
+"""
+        readme = VALID_README + "Render an image artifact with the editor.\n"
+    asset, package = _harness(tmp_path, source, readme=readme)
+    _write(package / module_path, module_source)
+
+    result = next(
+        result
+        for result in validate_harness(asset, infer_harness_capabilities(asset))
+        if result.check_id == check_id
+    )
+
+    assert result.status is Status.FAIL
+
+
+def test_output_test_requires_render_invocation_and_asserted_result(tmp_path):
+    source = VALID_CLI + """\
+
+@cli.command("render")
+def render():
+    pass
+"""
+    asset, package = _harness(
+        tmp_path,
+        source,
+        readme=VALID_README + "Render image artifacts with the editor backend.\n",
+    )
+    _write(package / "core" / "render.py", "def render_output(path):\n    return path\n")
+    _write(package / "utils" / "editor_backend.py", "def connect():\n    return 'ready'\n")
+    _write(
+        package / "tests" / "test_render_output.py",
+        "def test_render_output_name_only():\n"
+        "    output = 'artifact.png'\n"
+        "    assert output.endswith('.png')\n",
+    )
+
+    result = next(
+        result
+        for result in validate_harness(asset, infer_harness_capabilities(asset))
+        if result.check_id == "render-output-test"
+    )
+
+    assert result.status is Status.FAIL
+
+
+def test_api_data_export_command_is_not_an_editor_export_capability(tmp_path):
+    source = VALID_CLI + """\
+
+@cli.command("export-users")
+def export_users():
+    return {"users": []}
+"""
+    asset, _ = _harness(
+        tmp_path,
+        source,
+        readme=VALID_README + "Export API user records as JSON data for backup.\n",
+    )
+    capabilities = infer_harness_capabilities(asset)
+    by_id = {
+        result.check_id: result
+        for result in validate_harness(asset, capabilities)
+    }
+
+    assert "render_export" not in capabilities
+    assert by_id["render-export-behavior"].status is Status.NOT_APPLICABLE
+    assert by_id["render-backend"].status is Status.NOT_APPLICABLE
+    assert by_id["render-output-test"].status is Status.NOT_APPLICABLE
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        VALID_CLI,
+        """\
+import click
+
+@click.group(invoke_without_command=True)
+@click.option("--json", is_flag=True)
+@click.pass_context
+def cli(ctx, json):
+    if ctx.invoked_subcommand is None:
+        show_help()
+
+def show_help():
+    return "help"
+
+def run_repl():
+    return input("> ")
+
+def diagnostic_probe():
+    return run_repl()
+""",
+    ],
+)
+def test_default_repl_rejects_placeholder_or_unrelated_repl_functions(
+    tmp_path, source
+):
+    asset, _ = _harness(tmp_path, source, readme=VALID_README)
+
+    capabilities = infer_harness_capabilities(asset)
+
+    assert "repl" not in capabilities
+
+
+def test_default_repl_accepts_tied_non_placeholder_repl_call(tmp_path):
+    source = """\
+import click
+
+@click.group(invoke_without_command=True)
+@click.option("--json", is_flag=True)
+@click.pass_context
+def cli(ctx, json):
+    if ctx.invoked_subcommand is None:
+        run_repl()
+
+def run_repl():
+    while True:
+        line = input("> ")
+        if line == "quit":
+            return
+"""
+    asset, _ = _harness(tmp_path, source, readme=VALID_README)
+
+    capabilities = infer_harness_capabilities(asset)
+
+    assert "repl" in capabilities
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        """\
+from click import group, option
+
+@group()
+@option("--json", is_flag=True)
+@option("--project", type=str)
+def cli(json, project):
+    pass
+""",
+        """\
+import click as c
+
+@c.group()
+@c.option("--json", is_flag=True)
+@c.option("--project", type=str)
+def cli(json, project):
+    pass
+""",
+    ],
+)
+def test_click_import_aliases_resolve_group_and_option_decorators(tmp_path, source):
+    asset, _ = _harness(tmp_path, source, readme="Project-oriented CLI with JSON output.\n")
+
+    capabilities = infer_harness_capabilities(asset)
+
+    assert {"json", "project"} <= capabilities
+
+
+def test_unrelated_command_and_option_decorators_are_ignored(tmp_path):
+    source = """\
+class FakeFramework:
+    pass
+
+fake = FakeFramework()
+
+@fake.group(invoke_without_command=True)
+@fake.option("--json", is_flag=True)
+def cli(json):
+    if context.invoked_subcommand is None:
+        run_repl()
+
+@fake.command("render")
+def render():
+    pass
+
+def run_repl():
+    return input("> ")
+"""
+    asset, _ = _harness(
+        tmp_path,
+        source,
+        readme="Interactive editor REPL that renders image artifacts.\n",
+    )
+
+    capabilities = infer_harness_capabilities(asset)
+
+    assert "json" not in capabilities
+    assert "render_export" not in capabilities
+    assert "repl" not in capabilities

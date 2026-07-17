@@ -36,6 +36,18 @@ PROJECT_BEHAVIOR_PATTERN = re.compile(
     r"(load|save|open|read|write|persist|create)"
 )
 HARNESS_PROFILE = "cli-anything-harness"
+EDITOR_EXPORT_TERMS = frozenset(
+    "artifact audio canvas document frame image media mesh model preview scene "
+    "texture video".split()
+)
+CAPABILITY_BEHAVIOR_TERMS = {
+    "project": frozenset("create load open persist read save write".split()),
+    "session": frozenset("checkpoint history redo restore snapshot undo".split()),
+    "render_export": frozenset("execute export generate render save write".split()),
+}
+BACKEND_ACTION_TERMS = frozenset(
+    "connect execute export generate invoke load open render request run save".split()
+)
 
 
 def validate_skill(
@@ -142,10 +154,7 @@ def infer_harness_capabilities(asset: HarnessAsset) -> frozenset[str]:
 
     option_names: set[str] = set()
     command_names: set[str] = set()
-    function_names: set[str] = set()
-    has_default_group = False
-    has_default_dispatch = False
-    has_repl_implementation = False
+    has_default_repl = False
 
     for source_path in sorted(package_root.rglob("*.py")):
         if _is_test_path(source_path, package_root):
@@ -154,39 +163,31 @@ def infer_harness_capabilities(asset: HarnessAsset) -> frozenset[str]:
         tree = _parse_python(source)
         if tree is None:
             continue
+        module_aliases, decorator_aliases = _click_imports(tree)
+        group_names = _click_group_names(
+            tree, module_aliases, decorator_aliases
+        )
+        has_default_repl = has_default_repl or _has_structural_default_repl(
+            tree,
+            module_aliases,
+            decorator_aliases,
+            group_names,
+        )
 
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                function_names.add(node.name.lower().replace("_", "-"))
                 for decorator in node.decorator_list:
                     call = decorator if isinstance(decorator, ast.Call) else None
-                    decorator_name = _call_name(call.func if call else decorator)
-                    if decorator_name.endswith(".option") and call is not None:
+                    decorator_kind = _click_decorator_kind(
+                        call.func if call else decorator,
+                        module_aliases,
+                        decorator_aliases,
+                        group_names,
+                    )
+                    if decorator_kind == "option" and call is not None:
                         option_names.update(_option_declarations(call))
-                    if (
-                        decorator_name.endswith(".command")
-                        or decorator_name.endswith(".group")
-                    ):
+                    if decorator_kind in {"command", "group"}:
                         command_names.add(_decorated_command_name(node, call))
-                    if decorator_name.endswith(".group") and call is not None:
-                        has_default_group = has_default_group or _true_keyword(
-                            call, "invoke_without_command"
-                        )
-            elif (
-                isinstance(node, ast.Attribute)
-                and node.attr == "invoked_subcommand"
-            ):
-                has_default_dispatch = True
-            elif isinstance(node, ast.Call):
-                called_name = _call_name(node.func).lower()
-                if "repl" in called_name or "prompt" in called_name:
-                    has_repl_implementation = True
-            elif isinstance(node, ast.Name) and "repl" in node.id.lower():
-                has_repl_implementation = True
-
-        lowered_source = source.lower()
-        if "replskin" in lowered_source or "promptsession" in lowered_source:
-            has_repl_implementation = True
 
     documentation = _harness_documentation(asset, package_root).lower()
     capabilities: set[str] = set()
@@ -194,19 +195,12 @@ def infer_harness_capabilities(asset: HarnessAsset) -> frozenset[str]:
         capabilities.add("project")
     if command_names & {"session", "undo", "redo", "history"}:
         capabilities.add("session")
-    if _has_render_or_export_command(command_names):
+    if _has_render_or_export_command(command_names, documentation):
         capabilities.add("render_export")
     if "--json" in option_names:
         capabilities.add("json")
-    if (
-        has_default_group
-        and has_default_dispatch
-        and has_repl_implementation
-        and (
-            "repl" in documentation
-            or "interactive" in documentation
-            or any("repl" in name for name in function_names)
-        )
+    if has_default_repl and (
+        "repl" in documentation or "interactive" in documentation
     ):
         capabilities.add("repl")
     return frozenset(capabilities)
@@ -508,6 +502,145 @@ def _call_name(node: ast.AST) -> str:
     return ""
 
 
+def _click_imports(tree: ast.Module) -> tuple[set[str], dict[str, str]]:
+    module_aliases: set[str] = set()
+    decorator_aliases: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "click":
+                    module_aliases.add(alias.asname or "click")
+        elif isinstance(node, ast.ImportFrom) and node.module == "click":
+            for alias in node.names:
+                if alias.name in {"command", "group", "option"}:
+                    decorator_aliases[alias.asname or alias.name] = alias.name
+    return module_aliases, decorator_aliases
+
+
+def _click_group_names(
+    tree: ast.Module,
+    module_aliases: set[str],
+    decorator_aliases: Mapping[str, str],
+) -> set[str]:
+    functions = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+    group_names: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for function in functions:
+            if function.name in group_names:
+                continue
+            if any(
+                _click_decorator_kind(
+                    decorator.func if isinstance(decorator, ast.Call) else decorator,
+                    module_aliases,
+                    decorator_aliases,
+                    group_names,
+                )
+                == "group"
+                for decorator in function.decorator_list
+            ):
+                group_names.add(function.name)
+                changed = True
+    return group_names
+
+
+def _click_decorator_kind(
+    target: ast.AST,
+    module_aliases: set[str],
+    decorator_aliases: Mapping[str, str],
+    group_names: set[str],
+) -> str | None:
+    if isinstance(target, ast.Name):
+        return decorator_aliases.get(target.id)
+    if not isinstance(target, ast.Attribute):
+        return None
+    owner = _call_name(target.value)
+    if owner in module_aliases and target.attr in {"command", "group", "option"}:
+        return target.attr
+    if (
+        owner.split(".")[-1] in group_names
+        and target.attr in {"command", "group"}
+    ):
+        return target.attr
+    return None
+
+
+def _has_structural_default_repl(
+    tree: ast.Module,
+    module_aliases: set[str],
+    decorator_aliases: Mapping[str, str],
+    group_names: set[str],
+) -> bool:
+    definitions: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            definitions.setdefault(node.name, []).append(node)
+
+    for function in (
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ):
+        if not any(
+            isinstance(decorator, ast.Call)
+            and _click_decorator_kind(
+                decorator.func,
+                module_aliases,
+                decorator_aliases,
+                group_names,
+            )
+            == "group"
+            and _true_keyword(decorator, "invoke_without_command")
+            for decorator in function.decorator_list
+        ):
+            continue
+        for branch in (
+            node
+            for node in ast.walk(function)
+            if isinstance(node, ast.If) and _is_no_subcommand_test(node.test)
+        ):
+            for statement in branch.body:
+                for call in (
+                    node for node in ast.walk(statement) if isinstance(node, ast.Call)
+                ):
+                    called_name = _call_name(call.func).split(".")[-1]
+                    if not any(
+                        token in called_name.lower() for token in ("repl", "prompt")
+                    ):
+                        continue
+                    if any(
+                        _definition_has_behavior(definition)
+                        for definition in definitions.get(called_name, [])
+                    ):
+                        return True
+    return False
+
+
+def _is_no_subcommand_test(test: ast.expr) -> bool:
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        return any(
+            isinstance(node, ast.Attribute) and node.attr == "invoked_subcommand"
+            for node in ast.walk(test.operand)
+        )
+    if not isinstance(test, ast.Compare):
+        return False
+    has_dispatch = any(
+        isinstance(node, ast.Attribute) and node.attr == "invoked_subcommand"
+        for node in ast.walk(test)
+    )
+    compares_to_none = any(
+        isinstance(comparator, ast.Constant) and comparator.value is None
+        for comparator in test.comparators
+    )
+    checks_absence = any(isinstance(operator, (ast.Is, ast.Eq)) for operator in test.ops)
+    return has_dispatch and compares_to_none and checks_absence
+
+
 def _option_declarations(call: ast.Call) -> set[str]:
     declarations: set[str] = set()
     for argument in call.args:
@@ -547,11 +680,22 @@ def _true_keyword(call: ast.Call, name: str) -> bool:
     )
 
 
-def _has_render_or_export_command(commands: set[str]) -> bool:
-    return any(
-        token in name.split("-")
+def _has_render_or_export_command(commands: set[str], documentation: str) -> bool:
+    candidates = {
+        name
         for name in commands
-        for token in ("render", "export")
+        if {"render", "export"} & set(name.split("-"))
+    }
+    if not candidates:
+        return False
+    documented_terms = set(re.findall(r"[a-z0-9]+", documentation.lower()))
+    command_terms = {
+        token for command in candidates for token in command.split("-")
+    }
+    return (
+        "render" in documented_terms
+        or bool(EDITOR_EXPORT_TERMS & documented_terms)
+        or bool(EDITOR_EXPORT_TERMS & command_terms)
     )
 
 
@@ -659,35 +803,26 @@ def _has_behavior_evidence(
         tree = _parse_python(_read_text(source_path))
         if tree is None:
             continue
-        definitions = {
-            node.name.lower()
-            for node in ast.walk(tree)
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-        }
-        if not definitions:
-            continue
         stem = source_path.stem.lower()
-        if capability == "project":
-            if stem == "project" or any(
-                PROJECT_BEHAVIOR_PATTERN.search(name)
-                for name in definitions
+        for definition in ast.walk(tree):
+            if not isinstance(
+                definition, (ast.FunctionDef, ast.AsyncFunctionDef)
             ):
-                return True
-        elif capability == "session":
-            if stem == "session" or any(
-                token in name
-                for name in definitions
-                for token in ("undo", "redo", "snapshot", "checkpoint", "history")
-            ):
-                return True
-        elif capability == "render_export":
-            if stem in {"render", "export"} or any(
-                token in name
-                for name in definitions
-                for token in ("render", "export", "write_output", "save_output")
-            ):
+                continue
+            if _definition_matches_capability(
+                definition.name.lower(), stem, capability
+            ) and _definition_has_behavior(definition):
                 return True
     return False
+
+
+def _definition_matches_capability(name: str, stem: str, capability: str) -> bool:
+    if capability == "project":
+        return PROJECT_BEHAVIOR_PATTERN.search(name) is not None or (
+            stem == "project"
+            and any(token in name for token in CAPABILITY_BEHAVIOR_TERMS[capability])
+        )
+    return any(token in name for token in CAPABILITY_BEHAVIOR_TERMS[capability])
 
 
 def _has_backend_evidence(package_root: Path | None) -> bool:
@@ -699,18 +834,32 @@ def _has_backend_evidence(package_root: Path | None) -> bool:
         tree = _parse_python(_read_text(source_path))
         if tree is None:
             continue
-        definitions = [
-            node
+        backend_module = "backend" in source_path.stem.lower()
+        if any(
+            _backend_definition_has_behavior(node, backend_module)
             for node in ast.walk(tree)
             if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
-            and (
-                "backend" in source_path.stem.lower()
-                or "backend" in node.name.lower()
-            )
-        ]
-        if any(_definition_has_behavior(node) for node in definitions):
+        ):
             return True
     return False
+
+
+def _backend_definition_has_behavior(
+    node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef,
+    backend_module: bool,
+) -> bool:
+    if not backend_module and "backend" not in node.name.lower():
+        return False
+    if isinstance(node, ast.ClassDef):
+        return any(
+            any(token in method.name.lower() for token in BACKEND_ACTION_TERMS)
+            and _definition_has_behavior(method)
+            for method in node.body
+            if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef))
+        )
+    return any(
+        token in node.name.lower() for token in BACKEND_ACTION_TERMS
+    ) and _definition_has_behavior(node)
 
 
 def _definition_has_behavior(
@@ -729,40 +878,102 @@ def _definition_has_behavior(
 
 
 def _is_noop_statement(statement: ast.stmt) -> bool:
-    return isinstance(statement, ast.Pass) or (
-        isinstance(statement, ast.Expr)
-        and isinstance(statement.value, ast.Constant)
-        and isinstance(statement.value.value, (str, type(Ellipsis)))
+    if isinstance(statement, ast.Pass):
+        return True
+    if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant):
+        return isinstance(statement.value.value, (str, type(Ellipsis)))
+    if isinstance(statement, ast.Return):
+        return _is_placeholder_value(statement.value)
+    if isinstance(statement, ast.Raise):
+        exception = statement.exc
+        if isinstance(exception, ast.Call):
+            exception = exception.func
+        return _call_name(exception).split(".")[-1] == "NotImplementedError"
+    return False
+
+
+def _is_placeholder_value(value: ast.expr | None) -> bool:
+    return (
+        value is None
+        or isinstance(value, ast.Constant)
+        and value.value in {None, Ellipsis}
+        or isinstance(value, ast.Name)
+        and value.id == "NotImplemented"
     )
 
 
 def _has_output_test_evidence(harness_root: Path) -> bool:
     for test_path in sorted(harness_root.rglob("test*.py")):
         tree = _parse_python(_read_text(test_path))
-        if tree is None or not any(isinstance(node, ast.Assert) for node in ast.walk(tree)):
+        if tree is None:
             continue
-        evidence_terms = [test_path.stem]
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                evidence_terms.append(node.name)
-            elif isinstance(node, ast.Name):
-                evidence_terms.append(node.id)
-            elif isinstance(node, ast.Attribute):
-                evidence_terms.append(node.attr)
-            elif isinstance(node, ast.arg):
-                evidence_terms.append(node.arg)
-            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-                evidence_terms.append(node.value)
-        lowered = " ".join(evidence_terms).lower()
-        if (
-            any(token in lowered for token in ("render", "export"))
-            and any(
-                token in lowered
-                for token in ("output", "artifact", "result", "path", "file")
+        for function in ast.walk(tree):
+            if isinstance(
+                function, (ast.FunctionDef, ast.AsyncFunctionDef)
+            ) and _test_asserts_rendered_output(function):
+                return True
+    return False
+
+
+def _test_asserts_rendered_output(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> bool:
+    rendered_names: set[str] = set()
+    for node in ast.walk(function):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            value = node.value
+            if value is None:
+                continue
+            calls = [
+                child
+                for child in ast.walk(value)
+                if isinstance(child, ast.Call) and _is_render_export_call(child)
+            ]
+            if not calls:
+                continue
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            rendered_names.update(
+                name
+                for target in targets
+                for name in _assigned_names(target)
             )
+
+    output_terms = {"output", "artifact", "result", "path", "file"}
+    for assertion in (
+        node for node in ast.walk(function) if isinstance(node, ast.Assert)
+    ):
+        asserted_nodes = list(ast.walk(assertion.test))
+        if any(
+            isinstance(node, ast.Call) and _is_render_export_call(node)
+            for node in asserted_nodes
+        ):
+            return True
+        asserted_names = {
+            node.id for node in asserted_nodes if isinstance(node, ast.Name)
+        }
+        tied_names = rendered_names & asserted_names
+        if tied_names and any(
+            term in name.lower() for name in tied_names for term in output_terms
         ):
             return True
     return False
+
+
+def _is_render_export_call(call: ast.Call) -> bool:
+    name = _call_name(call.func).lower().split(".")[-1]
+    return "render" in name or "export" in name
+
+
+def _assigned_names(target: ast.expr) -> set[str]:
+    if isinstance(target, ast.Name):
+        return {target.id}
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return {
+            name
+            for element in target.elts
+            for name in _assigned_names(element)
+        }
+    return set()
 
 
 def _is_test_path(path: Path, package_root: Path) -> bool:
