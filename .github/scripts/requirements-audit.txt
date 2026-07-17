@@ -1,3 +1,4 @@
 PyYAML==6.0.3
 packaging==26.0
 pytest==9.1.1
+setuptools==83.0.0

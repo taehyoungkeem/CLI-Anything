@@ -25,9 +25,20 @@ jobs:
       - name: Install audit dependencies
         run: python -m pip install -r .github/scripts/requirements-audit.txt
 
+      - name: Prepare pinned installed-tier build backend
+        run: |
+          mkdir -p "${RUNNER_TEMP}/audit-build-backend-wheelhouse"
+          python -m pip download \
+            --only-binary=:all: \
+            --no-deps \
+            --require-hashes \
+            --dest "${RUNNER_TEMP}/audit-build-backend-wheelhouse" \
+            -r .github/scripts/requirements-build-backend.txt
+
       - name: Test audit tooling
         env:
           PYTHONPATH: .github/scripts
+          AUDIT_TEST_BUILD_BACKEND_WHEELHOUSE: ${{ runner.temp }}/audit-build-backend-wheelhouse
         run: python -m pytest .github/scripts/tests -q -p no:cacheprovider
 
       - name: Run static asset audit

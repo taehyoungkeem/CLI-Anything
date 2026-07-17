@@ -1,6 +1,13 @@
 import pytest
 
-from auditlib.models import Asset, AuditReport, CheckResult, Severity, Status
+from auditlib.models import (
+    Asset,
+    AuditReport,
+    CheckResult,
+    OutcomeCategory,
+    Severity,
+    Status,
+)
 from auditlib.reporting import render_json, render_markdown
 
 
@@ -53,6 +60,44 @@ def test_execution_argv_and_context_are_structured_in_both_reports():
     assert payload["execution_context"] == "unisolated/user-trusted"
     assert '["python", "-m", "pytest", "[REDACTED]"]' in markdown
     assert "unisolated/user-trusted" in markdown
+
+
+def test_operational_outcome_is_structured_in_both_reports():
+    check = CheckResult(
+        "harness:a",
+        "editable-install",
+        "installed",
+        Status.BLOCKED,
+        Severity.WARNING,
+        True,
+        "wheelhouse missing",
+        outcome=OutcomeCategory.MISSING_BUILD_BACKEND,
+    )
+    report = AuditReport(
+        assets=[Asset("harness:a", "harness", "/tmp/a", "repository")],
+        checks=[check],
+    )
+
+    payload = report.to_dict()["checks"][0]
+    markdown = render_markdown(report)
+
+    assert payload["outcome"] == "missing-build-backend"
+    assert "outcome=missing-build-backend" in markdown
+
+
+def test_legacy_check_result_constructor_keeps_optional_outcome_none():
+    check = CheckResult(
+        "skill:a",
+        "schema",
+        "agent-skills-standard",
+        Status.PASS,
+        Severity.INFO,
+        True,
+        "ok",
+    )
+
+    assert check.outcome is None
+    assert check.to_dict()["outcome"] is None
 
 
 def test_json_is_stable_regardless_of_input_order():

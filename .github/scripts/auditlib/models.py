@@ -24,6 +24,20 @@ class Severity(str, Enum):
     ERROR = "ERROR"
 
 
+class OutcomeCategory(str, Enum):
+    """Machine-readable explanation for an operational check outcome."""
+
+    SUCCESS = "success"
+    POLICY_BLOCKED = "policy-blocked"
+    MISSING_BUILD_BACKEND = "missing-build-backend"
+    MISSING_RUNTIME_PYTHON_DEPENDENCY = "missing-runtime-python-dependency"
+    MISSING_EXTERNAL_EXECUTABLE = "missing-external-executable"
+    UNSAFE_SOURCE = "unsafe-source"
+    TIMEOUT = "timeout"
+    EXECUTION_FAILURE = "execution-failure"
+    NOT_APPLICABLE = "not-applicable"
+
+
 @dataclass(frozen=True)
 class Asset:
     """One discoverable skill or harness."""
@@ -69,6 +83,7 @@ class CheckResult:
     command: Sequence[str] = ()
     execution_context: str | None = None
     tier: int | None = field(default=None, kw_only=True)
+    outcome: OutcomeCategory | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "command", tuple(str(part) for part in self.command))
@@ -81,6 +96,7 @@ class CheckResult:
             "command": list(self.command),
             "execution_context": self.execution_context,
             "message": self.message,
+            "outcome": self.outcome.value if self.outcome is not None else None,
             "profile": self.profile,
             "required": self.required,
             "severity": self.severity.value,
@@ -213,6 +229,7 @@ class AuditReport:
                 tuple(check.command),
                 check.execution_context or "",
                 check.tier if check.tier is not None else 99,
+                check.outcome.value if check.outcome is not None else "",
             ),
         )
         return {

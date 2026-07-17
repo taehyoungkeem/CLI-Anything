@@ -13,6 +13,11 @@ import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
+from auditlib.build_backend import (
+    BuildBackendError,
+    BuildBackendProvision,
+    validate_build_backend_wheelhouse,
+)
 from auditlib.discovery import (
     HarnessAsset,
     SkillAsset,
@@ -34,6 +39,7 @@ from auditlib.execution import (
 from auditlib.models import (
     AuditReport,
     CheckResult,
+    OutcomeCategory,
     Severity,
     Status,
     qualify_duplicate_asset_ids,
@@ -49,6 +55,7 @@ from auditlib.validation import (
 
 SCRIPT_ROOT = Path(__file__).resolve().parent
 POLICY_PATH = SCRIPT_ROOT / "audit-policy.json"
+BUILD_BACKEND_LOCK_PATH = SCRIPT_ROOT / "requirements-build-backend.txt"
 DEFAULT_TIMEOUT_SECONDS = 120.0
 SAFE_ENVIRONMENT_NAMES = (
     "LANG",
@@ -65,6 +72,14 @@ ENVIRONMENT_LOOKUP_PATTERN = re.compile(
     r"(?:getenv\(\s*|environ\.get\(\s*|environ\[\s*)"
     r"[\"']([A-Z][A-Z0-9_]*)[\"']"
 )
+PYTHON_DEPENDENCY_PATTERN = re.compile(
+    r"(?i)(?:ModuleNotFoundError|ImportError|No module named)"
+)
+EXTERNAL_EXECUTABLE_PATTERN = re.compile(
+    r"(?i)(?:command not found|executable[^\n]*(?:not found|missing))"
+)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, required=True)
@@ -81,6 +96,14 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "run exact audit-owned probes without a portable sandbox; "
             "requires explicit --select and labels all results user-trusted"
+        ),
+    )
+    parser.add_argument(
+        "--build-backend-wheelhouse",
+        type=Path,
+        help=(
+            "explicit local wheelhouse containing the hash-locked installed-tier "
+            "build backend; never downloaded by the audit"
         ),
     )
     parser.add_argument("--json-out", type=Path, required=True)
@@ -105,6 +128,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         and not args.select
     ):
         parser.error("unisolated execution requires explicit --select values")
+    if args.build_backend_wheelhouse is not None and args.mode != "installed":
+        parser.error("--build-backend-wheelhouse is only valid in installed mode")
 
     repo_root = args.repo_root.expanduser().resolve()
     codex_home = args.codex_home.expanduser().resolve()
@@ -117,7 +142,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     checks = _static_checks(assets, policy)
     timeout = _policy_timeout(policy)
-    if args.mode in {"offline", "installed"}:
+    build_backend_provision: BuildBackendProvision | None = None
+    operational_preflight_passed = True
+    if args.mode == "installed" and args.allow_unisolated_execution:
+        try:
+            build_backend_provision = validate_build_backend_wheelhouse(
+                args.build_backend_wheelhouse,
+                BUILD_BACKEND_LOCK_PATH,
+            )
+        except BuildBackendError as error:
+            operational_preflight_passed = False
+            checks.append(_installed_preflight_failure(error))
+    if operational_preflight_passed and args.mode in {"offline", "installed"}:
         checks.extend(
             _offline_checks(
                 selected,
@@ -126,13 +162,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 allow_unisolated=args.allow_unisolated_execution,
             )
         )
-    if args.mode == "installed":
+    if operational_preflight_passed and args.mode == "installed":
         checks.extend(
             _installed_checks(
                 selected,
                 timeout,
                 policy,
                 allow_unisolated=args.allow_unisolated_execution,
+                build_backend_provision=build_backend_provision,
             )
         )
     if args.mode == "backend":
@@ -366,17 +403,61 @@ def _offline_test_files(asset: HarnessAsset) -> list[Path]:
     ]
 
 
+def _installed_preflight_failure(error: BuildBackendError) -> CheckResult:
+    return CheckResult(
+        "audit:installed-tier",
+        "installed-build-backend-preflight",
+        "installed",
+        Status.BLOCKED,
+        Severity.WARNING,
+        True,
+        f"shared build-backend preflight blocked: {error}",
+        execution_context=UNISOLATED_CONTEXT,
+        outcome=OutcomeCategory.MISSING_BUILD_BACKEND,
+    )
+
+
 def _installed_checks(
     harnesses: Sequence[HarnessAsset],
     timeout: float,
     policy: Mapping[str, object],
     *,
     allow_unisolated: bool,
+    build_backend_provision: BuildBackendProvision | None,
 ) -> list[CheckResult]:
     checks: list[CheckResult] = []
     unsafe_actions = _unsafe_actions(policy)
+    if allow_unisolated:
+        if build_backend_provision is None:
+            raise RuntimeError("installed build-backend preflight was not performed")
+        checks.append(
+            CheckResult(
+                "audit:installed-tier",
+                "installed-build-backend-preflight",
+                "installed",
+                Status.PASS,
+                Severity.INFO,
+                True,
+                (
+                    f"validated {build_backend_provision.lock.name}=="
+                    f"{build_backend_provision.lock.version} "
+                    f"from one local wheelhouse for {len(harnesses)} harness(es)"
+                ),
+                execution_context=UNISOLATED_CONTEXT,
+                outcome=OutcomeCategory.SUCCESS,
+            )
+        )
     with tempfile.TemporaryDirectory(prefix="audit-assets-installed-") as temporary:
         temporary_root = Path(temporary)
+        backend_requirements_path: Path | None = None
+        if build_backend_provision is not None:
+            backend_requirements_path = temporary_root / "build-backend.lock"
+            backend_requirements_path.write_text(
+                f"{build_backend_provision.lock.name}=="
+                f"{build_backend_provision.lock.version} "
+                f"--hash=sha256:{build_backend_provision.lock.sha256}\n",
+                encoding="utf-8",
+            )
         for index, asset in enumerate(harnesses):
             setup_path = Path(asset.setup_path)
             unsafe = _unsafe_source_action([setup_path], unsafe_actions)
@@ -393,6 +474,7 @@ def _installed_checks(
                                 if allow_unisolated
                                 else BLOCKED_CONTEXT
                             ),
+                            outcome=OutcomeCategory.UNSAFE_SOURCE,
                         ),
                         _blocked(
                             asset,
@@ -404,6 +486,7 @@ def _installed_checks(
                                 if allow_unisolated
                                 else BLOCKED_CONTEXT
                             ),
+                            outcome=OutcomeCategory.UNSAFE_SOURCE,
                         ),
                     ]
                 )
@@ -418,6 +501,7 @@ def _installed_checks(
                 "install",
                 "--disable-pip-version-check",
                 "--no-input",
+                "--no-index",
                 "--no-deps",
                 "--no-build-isolation",
                 "-e",
@@ -444,9 +528,17 @@ def _installed_checks(
                     "installed-environment",
                     "installed",
                     create_result,
+                    outcome=_classify_installed_outcome(
+                        create_result,
+                        stage="installed-environment",
+                    ),
                 )
             )
             if create_result.status is not Status.PASS:
+                dependent_outcome = _classify_installed_outcome(
+                    create_result,
+                    stage="installed-environment",
+                )
                 checks.extend(
                     [
                         _blocked(
@@ -456,6 +548,7 @@ def _installed_checks(
                             "isolated environment could not be created",
                             command=install_command,
                             execution_context=create_result.execution_context,
+                            outcome=dependent_outcome,
                         ),
                         _blocked(
                             asset,
@@ -463,17 +556,107 @@ def _installed_checks(
                             "installed",
                             "isolated environment could not be created",
                             execution_context=create_result.execution_context,
+                            outcome=dependent_outcome,
                         ),
                     ]
                 )
                 continue
 
+            if build_backend_provision is None:
+                checks.extend(
+                    [
+                        _blocked(
+                            asset,
+                            "editable-install",
+                            "installed",
+                            "hash-locked build backend was not provisioned",
+                            command=install_command,
+                            execution_context=create_result.execution_context,
+                            outcome=OutcomeCategory.MISSING_BUILD_BACKEND,
+                        ),
+                        _blocked(
+                            asset,
+                            "installed-console-command",
+                            "installed",
+                            "hash-locked build backend was not provisioned",
+                            execution_context=create_result.execution_context,
+                            outcome=OutcomeCategory.MISSING_BUILD_BACKEND,
+                        ),
+                    ]
+                )
+                continue
+            assert backend_requirements_path is not None
+
             pip_environment = _execution_environment(
                 {
                     "PIP_DISABLE_PIP_VERSION_CHECK": "1",
                     "PIP_NO_INDEX": "1",
+                    "PIP_CONFIG_FILE": os.devnull,
+                    "PYTHONNOUSERSITE": "1",
                 }
             )
+            backend_command = [
+                str(python),
+                "-m",
+                "pip",
+                "install",
+                "--disable-pip-version-check",
+                "--no-input",
+                "--no-index",
+                "--no-deps",
+                "--only-binary=:all:",
+                "--require-hashes",
+                "--find-links",
+                str(build_backend_provision.wheelhouse),
+                "-r",
+                str(backend_requirements_path),
+            ]
+            backend_result = _run_declared_probe(
+                asset,
+                "installed-build-backend",
+                backend_command,
+                timeout,
+                pip_environment,
+                allow_unisolated=allow_unisolated,
+                read_only=False,
+            )
+            backend_outcome = _classify_installed_outcome(
+                backend_result,
+                stage="installed-build-backend",
+            )
+            checks.append(
+                _execution_check(
+                    asset,
+                    "installed-build-backend",
+                    "installed",
+                    backend_result,
+                    outcome=backend_outcome,
+                )
+            )
+            if backend_result.status is not Status.PASS:
+                checks.extend(
+                    [
+                        _blocked(
+                            asset,
+                            "editable-install",
+                            "installed",
+                            "hash-locked build backend could not be installed",
+                            command=install_command,
+                            execution_context=backend_result.execution_context,
+                            outcome=backend_outcome,
+                        ),
+                        _blocked(
+                            asset,
+                            "installed-console-command",
+                            "installed",
+                            "editable install was not available because the build backend failed",
+                            execution_context=backend_result.execution_context,
+                            outcome=backend_outcome,
+                        ),
+                    ]
+                )
+                continue
+
             install_result = _run_declared_probe(
                 asset,
                 "editable-install",
@@ -488,9 +671,17 @@ def _installed_checks(
                 "editable-install",
                 "installed",
                 install_result,
+                outcome=_classify_installed_outcome(
+                    install_result,
+                    stage="editable-install",
+                ),
             )
             checks.append(install_check)
             if install_check.status is not Status.PASS:
+                install_outcome = _classify_installed_outcome(
+                    install_result,
+                    stage="editable-install",
+                )
                 checks.append(
                     _blocked(
                         asset,
@@ -498,6 +689,7 @@ def _installed_checks(
                         "installed",
                         "editable install did not complete; console check not run",
                         execution_context=install_result.execution_context,
+                        outcome=install_outcome,
                     )
                 )
                 continue
@@ -511,6 +703,7 @@ def _installed_checks(
                         "installed",
                         "setup.py has no statically readable console_scripts entry",
                         execution_context=UNISOLATED_CONTEXT,
+                        outcome=OutcomeCategory.EXECUTION_FAILURE,
                     )
                 )
                 continue
@@ -525,6 +718,7 @@ def _installed_checks(
                     {
                         "CLI_ANYTHING_FORCE_INSTALLED": "1",
                         "PATH": str(command_path.parent),
+                        "PYTHONNOUSERSITE": "1",
                     }
                 ),
                 allow_unisolated=allow_unisolated,
@@ -536,6 +730,10 @@ def _installed_checks(
                     "installed-console-command",
                     "installed",
                     command_result,
+                    outcome=_classify_installed_outcome(
+                        command_result,
+                        stage="installed-console-command",
+                    ),
                 )
             )
     return checks
@@ -921,6 +1119,8 @@ def _execution_check(
     check_id: str,
     profile: str,
     result: ExecutionResult,
+    *,
+    outcome: OutcomeCategory | None = None,
 ) -> CheckResult:
     status = result.status
     evidence = "\n".join(part for part in (result.stderr, result.stdout) if part)
@@ -947,7 +1147,33 @@ def _execution_check(
         message,
         command=redact_command(result.command, ()),
         execution_context=result.execution_context,
+        outcome=outcome,
     )
+
+
+def _classify_installed_outcome(
+    result: ExecutionResult,
+    *,
+    stage: str,
+) -> OutcomeCategory:
+    """Classify installed-tier evidence without changing execution status."""
+    if result.status is Status.PASS:
+        return OutcomeCategory.SUCCESS
+    evidence = "\n".join((result.message, result.stderr, result.stdout))
+    if "timed out" in result.message.lower():
+        return OutcomeCategory.TIMEOUT
+    if (
+        not result.started
+        and "executable became unavailable" in result.message.lower()
+    ) or EXTERNAL_EXECUTABLE_PATTERN.search(evidence):
+        return OutcomeCategory.MISSING_EXTERNAL_EXECUTABLE
+    if result.status is Status.BLOCKED:
+        return OutcomeCategory.POLICY_BLOCKED
+    if stage == "installed-build-backend":
+        return OutcomeCategory.MISSING_BUILD_BACKEND
+    if PYTHON_DEPENDENCY_PATTERN.search(evidence):
+        return OutcomeCategory.MISSING_RUNTIME_PYTHON_DEPENDENCY
+    return OutcomeCategory.EXECUTION_FAILURE
 
 
 def _blocked(
@@ -959,6 +1185,7 @@ def _blocked(
     command: Sequence[str] = (),
     secret_values: Iterable[str] = (),
     execution_context: str | None = None,
+    outcome: OutcomeCategory | None = None,
 ) -> CheckResult:
     return CheckResult(
         asset.asset_id,
@@ -970,6 +1197,7 @@ def _blocked(
         message,
         command=redact_command(command, secret_values),
         execution_context=execution_context,
+        outcome=outcome,
     )
 
 
@@ -980,6 +1208,7 @@ def _failed(
     message: str,
     *,
     execution_context: str | None = None,
+    outcome: OutcomeCategory | None = None,
 ) -> CheckResult:
     return CheckResult(
         asset.asset_id,
@@ -990,6 +1219,7 @@ def _failed(
         True,
         message,
         execution_context=execution_context,
+        outcome=outcome,
     )
 
 

@@ -45,6 +45,7 @@ def _check_sort_key(check: CheckResult) -> tuple[object, ...]:
         tuple(check.command),
         check.execution_context or "",
         check.tier if check.tier is not None else 99,
+        check.outcome.value if check.outcome is not None else "",
     )
 
 
@@ -60,6 +61,8 @@ def _detail_lines(checks: Iterable[CheckResult]) -> list[str]:
             details += f"; argv={_cell(argv)}"
         if check.execution_context:
             details += f"; execution={_cell(check.execution_context)}"
+        if check.outcome is not None:
+            details += f"; outcome={check.outcome.value}"
         lines.append(
             f"- `{_cell(check.asset_id)}` / `{_cell(check.check_id)}` "
             f"({_cell(check.profile)}, {check.severity.value}): "

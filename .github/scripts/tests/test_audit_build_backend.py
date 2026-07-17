@@ -1,0 +1,89 @@
+import hashlib
+from pathlib import Path
+
+import pytest
+
+from auditlib.build_backend import (
+    BuildBackendError,
+    load_build_backend_lock,
+    validate_build_backend_wheelhouse,
+)
+
+
+OFFICIAL_SHA256 = "29b23c360f22f414dc7336bb39178cc7bcbf6021ed2733cde173f09dba19abb3"
+
+
+def _lock(path: Path, digest: str) -> Path:
+    path.write_text(
+        f"setuptools==83.0.0 --hash=sha256:{digest}\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_repository_lock_pins_exact_official_setuptools_wheel():
+    lock_path = Path(__file__).parents[1] / "requirements-build-backend.txt"
+
+    lock = load_build_backend_lock(lock_path)
+
+    assert lock.name == "setuptools"
+    assert lock.version == "83.0.0"
+    assert lock.filename == "setuptools-83.0.0-py3-none-any.whl"
+    assert lock.sha256 == OFFICIAL_SHA256
+
+
+def test_wheelhouse_validation_returns_exact_hash_locked_wheel(tmp_path):
+    wheelhouse = tmp_path / "wheelhouse"
+    wheelhouse.mkdir()
+    wheel = wheelhouse / "setuptools-83.0.0-py3-none-any.whl"
+    wheel.write_bytes(b"fixture wheel")
+    digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+
+    provision = validate_build_backend_wheelhouse(
+        wheelhouse,
+        _lock(tmp_path / "lock.txt", digest),
+    )
+
+    assert provision.wheel_path == wheel
+    assert provision.lock.sha256 == digest
+
+
+@pytest.mark.parametrize(
+    "content",
+    (
+        "setuptools>=83.0.0\n",
+        "setuptools==83.0.0\n",
+        "setuptools==83.0.0 --hash=sha256:abc\n",
+        (
+            "setuptools==83.0.0 --hash=sha256:"
+            + "0" * 64
+            + "\nwheel==1.0 --hash=sha256:"
+            + "1" * 64
+            + "\n"
+        ),
+    ),
+)
+def test_build_backend_lock_rejects_unpinned_or_ambiguous_content(
+    tmp_path, content
+):
+    lock_path = tmp_path / "lock.txt"
+    lock_path.write_text(content, encoding="utf-8")
+
+    with pytest.raises(BuildBackendError):
+        load_build_backend_lock(lock_path)
+
+
+def test_wheelhouse_validation_rejects_symlinked_wheel(tmp_path):
+    wheelhouse = tmp_path / "wheelhouse"
+    wheelhouse.mkdir()
+    outside = tmp_path / "outside.whl"
+    outside.write_bytes(b"fixture wheel")
+    wheel = wheelhouse / "setuptools-83.0.0-py3-none-any.whl"
+    wheel.symlink_to(outside)
+    digest = hashlib.sha256(outside.read_bytes()).hexdigest()
+
+    with pytest.raises(BuildBackendError, match="must not be a symlink"):
+        validate_build_backend_wheelhouse(
+            wheelhouse,
+            _lock(tmp_path / "lock.txt", digest),
+        )

@@ -1652,6 +1652,33 @@ python3 -m pytest cli_anything/<software>/tests/ -v
 CLI_ANYTHING_FORCE_INSTALLED=1 python3 -m pytest cli_anything/<software>/tests/ -v -s
 ```
 
+Maintainers can run the installed asset audit without giving pip index access.
+First prepare the exact hash-locked build backend in an explicit local
+wheelhouse, then opt in to the selected harness's unisolated probes:
+
+```bash
+python3 -m pip download \
+  --only-binary=:all: \
+  --no-deps \
+  --require-hashes \
+  --dest /tmp/cli-anything-build-backend \
+  -r .github/scripts/requirements-build-backend.txt
+
+python3 .github/scripts/audit_assets.py \
+  --repo-root . \
+  --codex-home /path/to/codex-home \
+  --mode installed \
+  --select harness:<software> \
+  --allow-unisolated-execution \
+  --build-backend-wheelhouse /tmp/cli-anything-build-backend \
+  --json-out /tmp/installed-audit.json \
+  --markdown-out /tmp/installed-audit.md
+```
+
+The audit validates the pinned wheel once, installs it into each fresh harness
+venv with `--no-index --no-deps`, and keeps editable installs on
+`--no-index --no-deps --no-build-isolation`. It never downloads a build backend.
+
 ---
 
 ## 🤝 Contributing

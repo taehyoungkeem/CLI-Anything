@@ -1542,6 +1542,10 @@ def test_ci_runs_audit_tests_and_always_uploads_static_reports():
 
     assert "python-version: \"3.12\"" in text
     assert "requirements-audit.txt" in text
+    assert "requirements-build-backend.txt" in text
+    assert "pip download" in text
+    assert "--require-hashes" in text
+    assert "AUDIT_TEST_BUILD_BACKEND_WHEELHOUSE" in text
     assert "-m pytest .github/scripts/tests" in text
     assert "audit_assets.py" in text
     assert "continue-on-error" not in text
