@@ -7,15 +7,20 @@ import a discovered skill, harness package, or setup module.
 from __future__ import annotations
 
 import ast
+import importlib
 import re
+import shutil
+import subprocess
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 import yaml
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
-from .discovery import HarnessAsset, SkillAsset
-from .models import CheckResult, Severity, Status
+from .discovery import HarnessAsset, SkillAsset, _harness_setup_metadata
+from .models import Asset, CheckResult, Severity, Status
 
 
 STANDARD_SKILL_FIELDS = frozenset(
@@ -57,6 +62,111 @@ BACKEND_ACTION_TERMS = frozenset(
 BACKEND_HELPER_TERMS = frozenset(
     "config description id info message metadata name status".split()
 )
+MARKDOWN_LINK_PATTERN = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+CODE_SPAN_PATTERN = re.compile(r"`([^`\n]+)`")
+SKILL_RESOURCE_DIRECTORIES = frozenset(
+    {"agents", "assets", "references", "resources", "scripts"}
+)
+TRIGGER_DESCRIPTION_PATTERNS = (
+    "use when",
+    "use this",
+    "use for",
+    "trigger",
+    "whenever",
+    "when the user",
+    "for tasks",
+)
+
+
+def validate_inventory(
+    asset: SkillAsset | HarnessAsset,
+    assets: Iterable[SkillAsset | HarnessAsset],
+) -> list[CheckResult]:
+    """Emit the four deterministic Tier 0 integrity records for one asset."""
+    owner_root = Path(asset.source_root).resolve(strict=False)
+    resolved = Path(
+        asset.resolved_path
+        if isinstance(asset, SkillAsset)
+        else asset.resolved_root
+    )
+    contained = resolved == owner_root or resolved.is_relative_to(owner_root)
+    logical_id = asset.logical_id or asset.asset_id
+    peers = sorted(
+        (
+            candidate
+            for candidate in assets
+            if candidate.kind == asset.kind
+            and (candidate.logical_id or candidate.asset_id) == logical_id
+        ),
+        key=lambda candidate: (candidate.path, candidate.owner, candidate.asset_id),
+    )
+    unique = len(peers) == 1
+    peer_evidence = ", ".join(
+        f"{candidate.owner}:{candidate.path}" for candidate in peers
+    )
+
+    broken = asset.broken_symlink
+    is_symlink = asset.is_symlink
+    if broken:
+        symlink_status = Status.FAIL
+        symlink_message = f"symlink target does not exist: {asset.path}"
+    elif is_symlink and not contained:
+        symlink_status = Status.FAIL
+        symlink_message = (
+            f"symlink target {resolved} escapes declared owner root {owner_root}"
+        )
+    elif is_symlink:
+        symlink_status = Status.PASS
+        symlink_message = f"symlink target exists within owner root: {resolved}"
+    else:
+        symlink_status = Status.PASS
+        symlink_message = "asset is not a symlink"
+
+    ownership_labels = {
+        "personal": "editable/personal",
+        "repository": "editable/repository",
+        "system-managed": "managed/read-only",
+        "plugin-managed": "managed/read-only",
+    }
+    ownership_label = ownership_labels.get(asset.owner)
+    return [
+        _inventory_result(
+            asset,
+            "inventory-containment",
+            Status.PASS if contained else Status.FAIL,
+            (
+                f"resolved path {resolved} is contained by {owner_root}"
+                if contained
+                else f"resolved path {resolved} escapes declared root {owner_root}"
+            ),
+        ),
+        _inventory_result(
+            asset,
+            "inventory-logical-id",
+            Status.PASS if unique else Status.FAIL,
+            (
+                f"logical ID {logical_id!r} is unique"
+                if unique
+                else f"duplicate or shadowed logical ID {logical_id!r}: {peer_evidence}"
+            ),
+        ),
+        _inventory_result(
+            asset,
+            "inventory-symlink",
+            symlink_status,
+            symlink_message,
+        ),
+        _inventory_result(
+            asset,
+            "inventory-ownership",
+            Status.PASS if ownership_label is not None else Status.FAIL,
+            (
+                f"ownership is explicitly classified as {ownership_label}"
+                if ownership_label is not None
+                else f"unknown ownership class {asset.owner!r}"
+            ),
+        ),
+    ]
 
 
 def validate_skill(
@@ -135,8 +245,61 @@ def validate_skill(
         )
     )
 
+    name_errors = _skill_name_errors(frontmatter, expected_name)
+    results.append(
+        _result(
+            asset,
+            check_id="skill-name",
+            profile="agent-skills-standard",
+            status=Status.FAIL if name_errors else Status.PASS,
+            severity=Severity.ERROR if name_errors else Severity.INFO,
+            required=True,
+            message=(
+                "; ".join(name_errors)
+                if name_errors
+                else f"skill name matches {expected_name!r} and naming constraints"
+            ),
+        )
+    )
+
+    description = frontmatter.get("description") if frontmatter else None
+    trigger_quality = (
+        isinstance(description, str)
+        and any(pattern in description.lower() for pattern in TRIGGER_DESCRIPTION_PATTERNS)
+    )
+    results.append(
+        _result(
+            asset,
+            check_id="skill-trigger",
+            profile="agent-skills-standard",
+            status=Status.PASS if trigger_quality else Status.FAIL,
+            severity=Severity.INFO if trigger_quality else Severity.WARNING,
+            required=False,
+            message=(
+                "description includes actionable when-to-use guidance"
+                if trigger_quality
+                else "description should say when an agent should use this skill"
+            ),
+        )
+    )
+
     line_count = len(text.splitlines())
     oversized = line_count > 500
+    results.append(
+        _result(
+            asset,
+            check_id="skill-length",
+            profile="agent-skills-standard",
+            status=Status.FAIL if oversized else Status.PASS,
+            severity=Severity.WARNING if oversized else Severity.INFO,
+            required=False,
+            message=(
+                f"SKILL.md has {line_count} lines; maximum is 500"
+                if oversized
+                else f"SKILL.md has {line_count} lines (limit 500)"
+            ),
+        )
+    )
     results.append(
         _result(
             asset,
@@ -152,6 +315,10 @@ def validate_skill(
             ),
         )
     )
+    results.append(_skill_reference_result(asset))
+    results.append(_skill_helper_syntax_result(asset))
+    results.append(_openai_agent_config_result(asset))
+    results.extend(_openai_quick_validator_results(asset))
     return results
 
 
@@ -234,6 +401,10 @@ def validate_harness(
     harness_root = Path(asset.path)
     package_root = _harness_package_root(asset)
     results: list[CheckResult] = []
+    setup_metadata, setup_errors = _harness_setup_metadata(Path(asset.setup_path))
+
+    results.append(_harness_structure_result(asset, package_root))
+    results.append(_harness_python_syntax_result(asset, package_root))
 
     namespace_init = harness_root / "cli_anything" / "__init__.py"
     results.append(
@@ -251,8 +422,9 @@ def validate_harness(
         )
     )
 
-    python_requires = _read_python_requires(Path(asset.setup_path))
-    valid_floor = _python_floor_is_at_least_310(python_requires)
+    declared_python = setup_metadata.get("python_requires")
+    python_requires = declared_python if isinstance(declared_python, str) else None
+    valid_floor = _python_310_is_supported(python_requires)
     results.append(
         _harness_result(
             asset,
@@ -261,12 +433,25 @@ def validate_harness(
             Severity.INFO if valid_floor else Severity.ERROR,
             True,
             (
-                f"python_requires={python_requires!r} has a >=3.10 floor"
+                f"Python 3.10 satisfies python_requires={python_requires!r}"
                 if valid_floor
-                else "setup.py must declare python_requires with a >=3.10 floor"
+                else (
+                    f"Python 3.10 does not satisfy python_requires={python_requires!r}"
+                    if python_requires is not None
+                    else "setup.py must declare python_requires satisfied by Python 3.10"
+                )
             ),
         )
     )
+
+    results.append(
+        _entry_point_result(asset, package_root, setup_metadata, setup_errors)
+    )
+    results.append(
+        _dependency_metadata_result(asset, setup_metadata, setup_errors)
+    )
+    results.append(_skill_mirror_result(asset, package_root))
+    results.append(_click_groups_result(asset, package_root))
 
     results.append(
         _capability_behavior_result(asset, package_root, declared, "project")
@@ -325,7 +510,7 @@ def validate_harness(
             )
         )
 
-    has_json = "json" in declared
+    has_json = "json" in declared and _has_json_output_path(package_root)
     results.append(
         _harness_result(
             asset,
@@ -334,9 +519,12 @@ def validate_harness(
             Severity.INFO if has_json else Severity.ERROR,
             True,
             (
-                "Click exposes a --json option"
+                "Click exposes --json and routes output through JSON serialization"
                 if has_json
-                else "portable harnesses must expose a Click --json option"
+                else (
+                    "portable harnesses need both a Click --json option and "
+                    "JSON serialization path"
+                )
             ),
         )
     )
@@ -355,6 +543,10 @@ def validate_harness(
             ),
         )
     )
+    results.append(_session_locking_result(asset, package_root, declared))
+    results.append(_installed_resolver_result(asset))
+    results.append(_backend_documentation_result(asset, package_root))
+    results.extend(_security_results(asset, package_root))
     return results
 
 
@@ -452,6 +644,357 @@ def _skill_metadata_errors(
     return errors
 
 
+def _skill_name_errors(
+    metadata: Mapping[str, Any] | None,
+    expected_name: str,
+) -> list[str]:
+    if metadata is None:
+        return ["cannot validate name until frontmatter is readable"]
+    name = metadata.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return ["name must be a non-empty string"]
+    errors: list[str] = []
+    if len(name) > 64:
+        errors.append("name must be at most 64 characters")
+    if SKILL_NAME_PATTERN.fullmatch(name) is None:
+        errors.append("name must use lowercase hyphen-case")
+    if name != expected_name:
+        errors.append(f"name {name!r} must match canonical skill name {expected_name!r}")
+    return errors
+
+
+def _skill_reference_result(asset: SkillAsset) -> CheckResult:
+    skill_root = Path(asset.path)
+    markdown_files = (
+        sorted(path for path in skill_root.rglob("*.md") if path.is_file())
+        if skill_root.is_dir()
+        else []
+    )
+    missing: list[str] = []
+    escapes: list[str] = []
+    inspected = 0
+    resolved_root = skill_root.resolve(strict=False)
+    for markdown in markdown_files:
+        content = _read_text(markdown)
+        for raw_target in _relative_markdown_targets(content):
+            inspected += 1
+            relative = unquote(urlsplit(raw_target).path)
+            target = (markdown.parent / relative).resolve(strict=False)
+            label = f"{markdown.relative_to(skill_root)} -> {relative}"
+            if not (target == resolved_root or target.is_relative_to(resolved_root)):
+                escapes.append(label)
+            elif not target.exists():
+                missing.append(label)
+    problems = [
+        *(f"missing {value}" for value in sorted(set(missing))),
+        *(f"escapes skill root {value}" for value in sorted(set(escapes))),
+    ]
+    return _result(
+        asset,
+        check_id="skill-references",
+        profile="agent-skills-standard",
+        status=Status.FAIL if problems else Status.PASS,
+        severity=Severity.ERROR if problems else Severity.INFO,
+        required=True,
+        message=(
+            "; ".join(problems)
+            if problems
+            else f"{inspected} local Markdown reference(s) resolve within the skill"
+        ),
+    )
+
+
+def _relative_markdown_targets(content: str) -> list[str]:
+    raw_targets = list(MARKDOWN_LINK_PATTERN.findall(content))
+    for value in CODE_SPAN_PATTERN.findall(content):
+        candidate = value.strip()
+        parsed = urlsplit(candidate)
+        if parsed.scheme or parsed.netloc or not parsed.path or parsed.path.startswith(("/", "~/")):
+            continue
+        path = Path(unquote(parsed.path))
+        first = path.parts[0] if path.parts else ""
+        if first in SKILL_RESOURCE_DIRECTORIES or path.suffix.lower() in {
+            ".md",
+            ".json",
+            ".py",
+            ".sh",
+            ".yaml",
+            ".yml",
+        }:
+            raw_targets.append(candidate)
+
+    targets: list[str] = []
+    for raw in raw_targets:
+        target = raw.strip()
+        if target.startswith("<") and target.endswith(">"):
+            target = target[1:-1]
+        target = target.split(maxsplit=1)[0]
+        parsed = urlsplit(target)
+        if (
+            parsed.scheme
+            or parsed.netloc
+            or not parsed.path
+            or parsed.path.startswith(("/", "~/"))
+        ):
+            continue
+        targets.append(target)
+    return list(dict.fromkeys(targets))
+
+
+def _skill_helper_syntax_result(asset: SkillAsset) -> CheckResult:
+    scripts_root = Path(asset.path) / "scripts"
+    if not scripts_root.is_dir():
+        return _result(
+            asset,
+            check_id="skill-helper-syntax",
+            profile="openai-codex",
+            status=Status.NOT_APPLICABLE,
+            severity=Severity.INFO,
+            required=False,
+            message="skill has no scripts directory",
+        )
+
+    helpers = sorted(path for path in scripts_root.rglob("*") if path.is_file())
+    errors: list[str] = []
+    blocked: list[str] = []
+    checked = 0
+    for helper in helpers:
+        relative = helper.relative_to(Path(asset.path)).as_posix()
+        suffix = helper.suffix.lower()
+        if suffix == ".py":
+            checked += 1
+            try:
+                ast.parse(helper.read_text(encoding="utf-8"), filename=str(helper))
+            except (OSError, UnicodeError, SyntaxError) as error:
+                errors.append(f"{relative} syntax error: {error}")
+            continue
+        parser: tuple[str, ...] | None = None
+        if suffix in {".sh", ".bash", ".zsh"}:
+            executable = shutil.which("bash")
+            parser = (executable, "-n") if executable else None
+        elif suffix in {".js", ".mjs", ".cjs"}:
+            executable = shutil.which("node")
+            parser = (executable, "--check") if executable else None
+        elif suffix == ".ps1":
+            executable = shutil.which("pwsh")
+            parser = (
+                (
+                    executable,
+                    "-NoProfile",
+                    "-Command",
+                    "[void][scriptblock]::Create((Get-Content -Raw -- $args[0]))",
+                    "--",
+                )
+                if executable
+                else None
+            )
+        elif helper.stat().st_mode & 0o111:
+            blocked.append(f"{relative}: no static parser for executable helper")
+            continue
+        else:
+            continue
+        checked += 1
+        if parser is None:
+            blocked.append(f"{relative}: required syntax parser is unavailable")
+            continue
+        completed = subprocess.run(
+            [*parser, str(helper)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout).strip().replace("\n", " ")
+            errors.append(f"{relative} syntax error: {detail}")
+
+    if errors:
+        status, severity, required = Status.FAIL, Severity.ERROR, True
+        message = "; ".join(errors)
+    elif blocked:
+        status, severity, required = Status.BLOCKED, Severity.WARNING, True
+        message = "; ".join(blocked)
+    elif checked:
+        status, severity, required = Status.PASS, Severity.INFO, True
+        message = f"{checked} executable helper(s) pass static syntax parsing"
+    else:
+        status, severity, required = Status.NOT_APPLICABLE, Severity.INFO, False
+        message = "scripts directory contains no executable helpers"
+    return _result(
+        asset,
+        check_id="skill-helper-syntax",
+        profile="openai-codex",
+        status=status,
+        severity=severity,
+        required=required,
+        message=message,
+    )
+
+
+def _openai_agent_config_result(asset: SkillAsset) -> CheckResult:
+    skill_root = Path(asset.path)
+    agents_root = skill_root / "agents"
+    config_path = agents_root / "openai.yaml"
+    applicable = (
+        asset.required_profile == "openai-codex"
+        and asset.owner in {"personal", "system-managed"}
+    ) or agents_root.exists() or config_path.exists()
+    if not applicable:
+        return _result(
+            asset,
+            check_id="openai-agent-config",
+            profile="openai-codex",
+            status=Status.NOT_APPLICABLE,
+            severity=Severity.INFO,
+            required=False,
+            message="Codex agent interface metadata is not applicable",
+        )
+    if not config_path.is_file():
+        return _result(
+            asset,
+            check_id="openai-agent-config",
+            profile="openai-codex",
+            status=Status.FAIL,
+            severity=Severity.ERROR,
+            required=True,
+            message="applicable skill is missing agents/openai.yaml",
+        )
+
+    errors: list[str] = []
+    try:
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError) as error:
+        config = None
+        errors.append(f"agents/openai.yaml is invalid: {error}")
+    if not isinstance(config, Mapping):
+        if not errors:
+            errors.append("agents/openai.yaml must contain a mapping")
+    else:
+        interface = config.get("interface")
+        if not isinstance(interface, Mapping):
+            errors.append("agents/openai.yaml interface must be a mapping")
+        else:
+            for field in ("display_name", "short_description"):
+                value = interface.get(field)
+                if not isinstance(value, str) or not value.strip():
+                    errors.append(
+                        f"agents/openai.yaml interface.{field} must be a "
+                        "non-empty string"
+                    )
+            default_prompt = interface.get("default_prompt")
+            if default_prompt is not None and not isinstance(default_prompt, str):
+                errors.append("agents/openai.yaml interface.default_prompt must be a string")
+            for icon_field in ("icon_small", "icon_large"):
+                icon = interface.get(icon_field)
+                if icon is None:
+                    continue
+                if not isinstance(icon, str) or not icon.startswith("./"):
+                    errors.append(
+                        f"agents/openai.yaml interface.{icon_field} must be a "
+                        "./ relative path"
+                    )
+                    continue
+                icon_path = (skill_root / icon[2:]).resolve(strict=False)
+                resolved_root = skill_root.resolve(strict=False)
+                if not (
+                    (icon_path == resolved_root or icon_path.is_relative_to(resolved_root))
+                    and icon_path.is_file()
+                ):
+                    errors.append(f"agents/openai.yaml interface.{icon_field} target is missing")
+    return _result(
+        asset,
+        check_id="openai-agent-config",
+        profile="openai-codex",
+        status=Status.FAIL if errors else Status.PASS,
+        severity=Severity.ERROR if errors else Severity.INFO,
+        required=True,
+        message="; ".join(errors) if errors else "agents/openai.yaml is structurally consistent",
+    )
+
+
+def _load_openai_quick_validator():
+    try:
+        module = importlib.import_module("skills_ref")
+    except (ImportError, ModuleNotFoundError):
+        return None
+    validator = getattr(module, "validate", None)
+    return validator if callable(validator) else None
+
+
+def _openai_quick_validator_results(asset: SkillAsset) -> list[CheckResult]:
+    applicable = asset.required_profile == "openai-codex"
+    if not applicable:
+        return [
+            _result(
+                asset,
+                check_id=check_id,
+                profile="openai-codex",
+                status=Status.NOT_APPLICABLE,
+                severity=Severity.INFO,
+                required=False,
+                message="installed OpenAI quick-validator is not applicable to this profile",
+            )
+            for check_id in (
+                "openai-quick-validator-availability",
+                "openai-quick-validator-result",
+            )
+        ]
+    validator = _load_openai_quick_validator()
+    if validator is None:
+        return [
+            _result(
+                asset,
+                check_id=check_id,
+                profile="openai-codex",
+                status=Status.BLOCKED,
+                severity=Severity.WARNING,
+                required=True,
+                message="installed skills_ref quick-validator is unavailable",
+            )
+            for check_id in (
+                "openai-quick-validator-availability",
+                "openai-quick-validator-result",
+            )
+        ]
+    availability = _result(
+        asset,
+        check_id="openai-quick-validator-availability",
+        profile="openai-codex",
+        status=Status.PASS,
+        severity=Severity.INFO,
+        required=True,
+        message="installed skills_ref quick-validator is available",
+    )
+    try:
+        raw_errors = validator(Path(asset.path))
+        errors = [str(error) for error in raw_errors]
+    except Exception as error:  # validator isolation: report, never crash the audit
+        return [
+            availability,
+            _result(
+                asset,
+                check_id="openai-quick-validator-result",
+                profile="openai-codex",
+                status=Status.FAIL,
+                severity=Severity.ERROR,
+                required=True,
+                message=f"skills_ref quick-validator raised {type(error).__name__}: {error}",
+            ),
+        ]
+    return [
+        availability,
+        _result(
+            asset,
+            check_id="openai-quick-validator-result",
+            profile="openai-codex",
+            status=Status.FAIL if errors else Status.PASS,
+            severity=Severity.ERROR if errors else Severity.INFO,
+            required=True,
+            message="; ".join(errors) if errors else "skills_ref quick-validator passed",
+        ),
+    ]
+
+
 def _expected_skill_name(asset: SkillAsset) -> str:
     skill_path = Path(asset.path)
     parts = skill_path.parts
@@ -504,6 +1047,759 @@ def _harness_package_root(asset: HarnessAsset) -> Path | None:
         if path.is_dir() and not path.name.startswith(".")
     )
     return packages[0] if len(packages) == 1 else None
+
+
+def _harness_structure_result(
+    asset: HarnessAsset, package_root: Path | None
+) -> CheckResult:
+    harness_root = Path(asset.path)
+    missing: list[str] = []
+    if not Path(asset.setup_path).is_file():
+        missing.append("setup.py")
+    namespace_root = harness_root / "cli_anything"
+    if not namespace_root.is_dir():
+        missing.append("cli_anything/")
+    packages = (
+        sorted(
+            path
+            for path in namespace_root.iterdir()
+            if path.is_dir() and not path.name.startswith(".")
+        )
+        if namespace_root.is_dir()
+        else []
+    )
+    if len(packages) != 1:
+        missing.append(
+            f"exactly one cli_anything subpackage (found {len(packages)})"
+        )
+    if package_root is None:
+        missing.append("resolvable package root")
+    else:
+        required_paths = (
+            package_root / "__init__.py",
+            package_root / "__main__.py",
+            package_root / "README.md",
+            package_root / "core",
+            package_root / "utils",
+            package_root / "tests",
+        )
+        missing.extend(
+            str(path.relative_to(harness_root))
+            for path in required_paths
+            if not path.exists()
+        )
+        if not any(package_root.glob("*_cli.py")):
+            missing.append(f"{package_root.name}/*_cli.py")
+        if not any((package_root / "tests").glob("test*.py")):
+            missing.append(f"{package_root.name}/tests/test*.py")
+    return _harness_result(
+        asset,
+        "harness-structure",
+        Status.FAIL if missing else Status.PASS,
+        Severity.ERROR if missing else Severity.INFO,
+        True,
+        (
+            "missing or invalid structure: " + ", ".join(missing)
+            if missing
+            else "required CLI-Anything directory structure is present"
+        ),
+    )
+
+
+def _harness_python_syntax_result(
+    asset: HarnessAsset, package_root: Path | None
+) -> CheckResult:
+    paths = [Path(asset.setup_path)]
+    if package_root is not None:
+        paths.extend(sorted(package_root.rglob("*.py")))
+    errors: list[str] = []
+    for path in paths:
+        if not path.is_file():
+            errors.append(f"missing {path}")
+            continue
+        try:
+            ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except (OSError, UnicodeError, SyntaxError) as error:
+            errors.append(f"{_relative_harness_path(asset, path)}: {error}")
+    return _harness_result(
+        asset,
+        "harness-python-syntax",
+        Status.FAIL if errors else Status.PASS,
+        Severity.ERROR if errors else Severity.INFO,
+        True,
+        "; ".join(errors) if errors else f"{len(paths)} Python file(s) parse successfully",
+    )
+
+
+def _entry_point_result(
+    asset: HarnessAsset,
+    package_root: Path | None,
+    setup_metadata: Mapping[str, object],
+    setup_errors: list[str],
+) -> CheckResult:
+    entry_point = _setup_console_entry_point(setup_metadata.get("entry_points"))
+    relevant_errors = [error for error in setup_errors if "entry_points" in error]
+    if relevant_errors:
+        return _harness_result(
+            asset,
+            "entry-point",
+            Status.BLOCKED,
+            Severity.WARNING,
+            True,
+            "; ".join(relevant_errors),
+        )
+    if entry_point is None:
+        return _harness_result(
+            asset,
+            "entry-point",
+            Status.FAIL,
+            Severity.ERROR,
+            True,
+            "setup.py must declare one console_scripts entry point",
+        )
+    match = re.fullmatch(
+        r"\s*([A-Za-z0-9_.-]+)\s*=\s*"
+        r"([A-Za-z_][A-Za-z0-9_.]*):([A-Za-z_][A-Za-z0-9_.]*)\s*",
+        entry_point,
+    )
+    if match is None:
+        return _harness_result(
+            asset,
+            "entry-point",
+            Status.FAIL,
+            Severity.ERROR,
+            True,
+            f"invalid console_scripts entry point syntax: {entry_point!r}",
+        )
+    _command, module_name, callable_name = match.groups()
+    harness_root = Path(asset.path)
+    module_parts = module_name.split(".")
+    module_path = harness_root.joinpath(*module_parts).with_suffix(".py")
+    if not module_path.is_file():
+        package_init = harness_root.joinpath(*module_parts, "__init__.py")
+        module_path = package_init if package_init.is_file() else module_path
+    if not module_path.is_file():
+        return _harness_result(
+            asset,
+            "entry-point",
+            Status.FAIL,
+            Severity.ERROR,
+            True,
+            f"entry point module does not exist: {module_name}",
+        )
+    try:
+        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+    except (OSError, UnicodeError, SyntaxError) as error:
+        return _harness_result(
+            asset,
+            "entry-point",
+            Status.BLOCKED,
+            Severity.WARNING,
+            True,
+            f"cannot inspect entry point module: {error}",
+        )
+    root_callable = callable_name.split(".", 1)[0]
+    defined = any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        and node.name == root_callable
+        or isinstance(node, (ast.Assign, ast.AnnAssign))
+        and root_callable in {
+            name
+            for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+            for name in _assigned_names(target)
+        }
+        for node in tree.body
+    )
+    return _harness_result(
+        asset,
+        "entry-point",
+        Status.PASS if defined else Status.FAIL,
+        Severity.INFO if defined else Severity.ERROR,
+        True,
+        (
+            f"console entry point resolves statically: {entry_point}"
+            if defined
+            else f"entry point callable is missing: {module_name}:{callable_name}"
+        ),
+    )
+
+
+def _setup_console_entry_point(value: object) -> str | None:
+    if not isinstance(value, Mapping):
+        return None
+    scripts = value.get("console_scripts")
+    if not isinstance(scripts, (list, tuple)):
+        return None
+    entries = sorted(item for item in scripts if isinstance(item, str))
+    return entries[0] if entries else None
+
+
+def _dependency_metadata_result(
+    asset: HarnessAsset,
+    setup_metadata: Mapping[str, object],
+    setup_errors: list[str],
+) -> CheckResult:
+    relevant_errors = [error for error in setup_errors if "install_requires" in error]
+    dependencies = setup_metadata.get("install_requires")
+    valid_sequence = isinstance(dependencies, (list, tuple)) and all(
+        isinstance(item, str) and item.strip() for item in dependencies
+    )
+    has_click = valid_sequence and any(
+        re.split(r"[<>=!~\s\[]", dependency, maxsplit=1)[0].lower() == "click"
+        for dependency in dependencies
+    )
+    valid = bool(valid_sequence and dependencies and has_click and not relevant_errors)
+    problems = list(relevant_errors)
+    if not valid_sequence:
+        problems.append("install_requires must be a statically resolvable string list")
+    elif not dependencies:
+        problems.append("install_requires must not be empty")
+    elif not has_click:
+        problems.append("install_requires must declare Click")
+    return _harness_result(
+        asset,
+        "dependency-metadata",
+        Status.PASS if valid else Status.FAIL,
+        Severity.INFO if valid else Severity.ERROR,
+        True,
+        (
+            f"{len(dependencies)} dependency declaration(s) include Click"
+            if valid
+            else "; ".join(dict.fromkeys(problems))
+        ),
+    )
+
+
+def _skill_mirror_result(
+    asset: HarnessAsset, package_root: Path | None
+) -> CheckResult:
+    if package_root is None:
+        return _harness_result(
+            asset,
+            "skill-mirror",
+            Status.BLOCKED,
+            Severity.WARNING,
+            True,
+            "package root is unresolved; cannot inspect skill mirrors",
+        )
+    packaged = (
+        Path(asset.packaged_skill)
+        if asset.packaged_skill
+        else package_root / "skills" / "SKILL.md"
+    )
+    canonical = (
+        Path(asset.canonical_skill)
+        if asset.canonical_skill
+        else Path(asset.source_root)
+        / "skills"
+        / f"cli-anything-{package_root.name.replace('_', '-')}"
+        / "SKILL.md"
+    )
+    problems: list[str] = []
+    if not packaged.is_file():
+        problems.append(f"missing packaged skill {packaged}")
+    if not canonical.is_file():
+        problems.append(f"missing canonical skill {canonical}")
+    if not problems:
+        try:
+            source = packaged.read_text(encoding="utf-8")
+            actual = canonical.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            problems.append(f"cannot read skill mirror: {error}")
+        else:
+            expected_name = canonical.parent.name
+            if _rewrite_skill_name(source, expected_name) != actual:
+                problems.append("canonical SKILL.md is stale relative to packaged source")
+            source_resources = _skill_resource_map(packaged.parent)
+            canonical_resources = _skill_resource_map(canonical.parent)
+            if source_resources != canonical_resources:
+                problems.append("canonical skill resources differ from packaged resources")
+    return _harness_result(
+        asset,
+        "skill-mirror",
+        Status.FAIL if problems else Status.PASS,
+        Severity.ERROR if problems else Severity.INFO,
+        True,
+        (
+            "; ".join(problems)
+            if problems
+            else "canonical and packaged skill mirrors are synchronized"
+        ),
+    )
+
+
+def _rewrite_skill_name(content: str, skill_id: str) -> str:
+    if not content.startswith("---\n"):
+        return content
+    parts = content.split("---\n", 2)
+    if len(parts) < 3:
+        return content
+    _, frontmatter, body = parts
+    lines = frontmatter.splitlines(keepends=True)
+    rewritten: list[str] = []
+    replaced = False
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if not replaced and line.startswith("name:"):
+            rewritten.append(f'name: "{skill_id}"\n')
+            replaced = True
+            index += 1
+            while index < len(lines) and lines[index].startswith((" ", "\t")):
+                index += 1
+            continue
+        rewritten.append(line)
+        index += 1
+    if not replaced:
+        rewritten.insert(0, f'name: "{skill_id}"\n')
+    return f"---\n{''.join(rewritten)}---\n{body}"
+
+
+def _skill_resource_map(skill_root: Path) -> dict[str, bytes]:
+    resources: dict[str, bytes] = {}
+    for directory_name in ("assets", "references", "scripts"):
+        directory = skill_root / directory_name
+        if not directory.is_dir():
+            continue
+        for path in sorted(candidate for candidate in directory.rglob("*") if candidate.is_file()):
+            resources[path.relative_to(skill_root).as_posix()] = path.read_bytes()
+    return resources
+
+
+def _click_groups_result(
+    asset: HarnessAsset, package_root: Path | None
+) -> CheckResult:
+    if package_root is None:
+        return _harness_result(
+            asset,
+            "click-groups",
+            Status.BLOCKED,
+            Severity.WARNING,
+            True,
+            "package root is unresolved",
+        )
+    groups: set[str] = set()
+    parse_errors: list[str] = []
+    for path in _production_python_paths(package_root):
+        tree = _parse_python(_read_text(path))
+        if tree is None:
+            parse_errors.append(_relative_harness_path(asset, path))
+            continue
+        module_aliases, decorator_aliases = _click_imports(tree)
+        groups.update(_click_group_names(tree, module_aliases, decorator_aliases))
+    if groups:
+        return _harness_result(
+            asset,
+            "click-groups",
+            Status.PASS,
+            Severity.INFO,
+            True,
+            "Click group(s) discovered: " + ", ".join(sorted(groups)),
+        )
+    if parse_errors:
+        return _harness_result(
+            asset,
+            "click-groups",
+            Status.BLOCKED,
+            Severity.WARNING,
+            True,
+            "unparseable source prevents Click group inspection: " + ", ".join(parse_errors),
+        )
+    return _harness_result(
+        asset,
+        "click-groups",
+        Status.FAIL,
+        Severity.ERROR,
+        True,
+        "no real Click @group declaration was found",
+    )
+
+
+def _has_json_output_path(package_root: Path | None) -> bool:
+    if package_root is None:
+        return False
+    for path in _production_python_paths(package_root):
+        tree = _parse_python(_read_text(path))
+        if tree is None:
+            continue
+        for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
+            name = _call_name(call.func)
+            if name in {"json.dump", "json.dumps"} or name.endswith(".json"):
+                return True
+    return False
+
+
+def _session_locking_result(
+    asset: HarnessAsset,
+    package_root: Path | None,
+    declared: set[str],
+) -> CheckResult:
+    if "session" not in declared:
+        return _not_applicable(
+            asset,
+            "session-locking",
+            "session persistence capability is not declared",
+        )
+    evidence: list[str] = []
+    if package_root is not None:
+        for path in _production_python_paths(package_root):
+            tree = _parse_python(_read_text(path))
+            if tree is None:
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and (
+                    _call_name(node.func).endswith(("flock", "locking", ".lock"))
+                    or _call_name(node.func).split(".")[-1] in {"FileLock", "SoftFileLock"}
+                ):
+                    evidence.append(f"{_relative_harness_path(asset, path)}:{node.lineno}")
+    return _harness_result(
+        asset,
+        "session-locking",
+        Status.PASS if evidence else Status.FAIL,
+        Severity.INFO if evidence else Severity.ERROR,
+        True,
+        (
+            "exclusive session lock evidence: " + ", ".join(evidence)
+            if evidence
+            else "declared session persistence lacks exclusive file-lock evidence"
+        ),
+    )
+
+
+def _installed_resolver_result(asset: HarnessAsset) -> CheckResult:
+    test_paths = sorted(Path(asset.path).rglob("test*.py"))
+    parse_errors: list[str] = []
+    for path in test_paths:
+        source = _read_text(path)
+        tree = _parse_python(source)
+        if tree is None:
+            parse_errors.append(_relative_harness_path(asset, path))
+            continue
+        for function in (
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == "_resolve_cli"
+        ):
+            function_source = ast.get_source_segment(source, function) or ""
+            has_force = "CLI_ANYTHING_FORCE_INSTALLED" in function_source
+            has_which = any(
+                isinstance(node, ast.Call)
+                and _call_name(node.func).endswith("which")
+                for node in ast.walk(function)
+            )
+            has_fail_closed = any(isinstance(node, ast.Raise) for node in ast.walk(function))
+            if has_force and has_which and has_fail_closed:
+                return _harness_result(
+                    asset,
+                    "installed-resolver",
+                    Status.PASS,
+                    Severity.INFO,
+                    True,
+                    f"installed-command resolver found in {_relative_harness_path(asset, path)}",
+                )
+    if parse_errors:
+        return _harness_result(
+            asset,
+            "installed-resolver",
+            Status.BLOCKED,
+            Severity.WARNING,
+            True,
+            "test syntax prevents resolver inspection: " + ", ".join(parse_errors),
+        )
+    return _harness_result(
+        asset,
+        "installed-resolver",
+        Status.FAIL,
+        Severity.ERROR,
+        True,
+        "tests must provide _resolve_cli with PATH lookup and fail-closed force-installed mode",
+    )
+
+
+def _backend_documentation_result(
+    asset: HarnessAsset, package_root: Path | None
+) -> CheckResult:
+    if package_root is None:
+        return _harness_result(
+            asset,
+            "backend-documentation",
+            Status.BLOCKED,
+            Severity.WARNING,
+            True,
+            "package root is unresolved",
+        )
+    backend_paths = sorted(package_root.rglob("*backend*.py"))
+    backend_type = asset.backend_type or ("python-module" if backend_paths else None)
+    if backend_type is None:
+        return _not_applicable(
+            asset,
+            "backend-documentation",
+            "no backend integration is statically declared",
+        )
+    documentation = _harness_documentation(asset, package_root).lower()
+    documented = "backend" in documentation and any(
+        term in documentation
+        for term in ("install", "prerequisite", "require", "service", "executable")
+    )
+    return _harness_result(
+        asset,
+        "backend-documentation",
+        Status.PASS if documented else Status.FAIL,
+        Severity.INFO if documented else Severity.ERROR,
+        True,
+        (
+            f"README documents {backend_type} backend requirements"
+            if documented
+            else f"README must document requirements for the {backend_type} backend"
+        ),
+    )
+
+
+def _security_results(
+    asset: HarnessAsset, package_root: Path | None
+) -> list[CheckResult]:
+    checkers = (
+        ("security-unsafe-xml", _unsafe_xml_findings),
+        ("security-shell-execution", _shell_execution_findings),
+        ("security-path-traversal", _path_traversal_findings),
+        ("security-bare-exception", _bare_exception_findings),
+        ("security-hardcoded-secret", _hardcoded_secret_findings),
+        ("security-unsafe-tempfile", _unsafe_tempfile_findings),
+    )
+    if package_root is None:
+        return [
+            _harness_result(
+                asset,
+                check_id,
+                Status.BLOCKED,
+                Severity.WARNING,
+                True,
+                "package root is unresolved; static security inspection is blocked",
+            )
+            for check_id, _checker in checkers
+        ]
+    parsed: list[tuple[Path, ast.Module]] = []
+    parse_errors: list[str] = []
+    for path in _production_python_paths(package_root):
+        tree = _parse_python(_read_text(path))
+        if tree is None:
+            parse_errors.append(_relative_harness_path(asset, path))
+        else:
+            parsed.append((path, tree))
+    results: list[CheckResult] = []
+    for check_id, checker in checkers:
+        findings = checker(asset, parsed)
+        if findings:
+            status, severity = Status.FAIL, Severity.ERROR
+            message = "; ".join(findings)
+        elif parse_errors:
+            status, severity = Status.BLOCKED, Severity.WARNING
+            message = "unparseable source prevents complete inspection: " + ", ".join(parse_errors)
+        else:
+            status, severity = Status.PASS, Severity.INFO
+            message = f"no {check_id.removeprefix('security-').replace('-', ' ')} evidence found"
+        results.append(
+            _harness_result(asset, check_id, status, severity, True, message)
+        )
+    return results
+
+
+def _unsafe_xml_findings(
+    asset: HarnessAsset, parsed: list[tuple[Path, ast.Module]]
+) -> list[str]:
+    findings: list[str] = []
+    unsafe_modules = (
+        "xml.etree.ElementTree",
+        "xml.dom.minidom",
+        "xml.sax",
+        "lxml.etree",
+    )
+    parse_calls = {"parse", "fromstring", "parseString", "XML", "XMLParser"}
+    for path, tree in parsed:
+        aliases: set[str] = set()
+        direct: set[str] = set()
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.startswith(unsafe_modules):
+                        aliases.add(alias.asname or alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                if node.module.startswith(unsafe_modules):
+                    for alias in node.names:
+                        direct.add(alias.asname or alias.name)
+                elif node.module in {"xml.etree", "xml.dom"}:
+                    for alias in node.names:
+                        aliases.add(alias.asname or alias.name)
+        for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
+            name = _call_name(call.func)
+            terminal = name.split(".")[-1]
+            prefix = name.split(".")[0]
+            if terminal in parse_calls and (prefix in aliases or terminal in direct):
+                findings.append(
+                    f"{_relative_harness_path(asset, path)}:{call.lineno} "
+                    f"unsafe XML parser call {name}"
+                )
+    return findings
+
+
+def _shell_execution_findings(
+    asset: HarnessAsset, parsed: list[tuple[Path, ast.Module]]
+) -> list[str]:
+    findings: list[str] = []
+    for path, tree in parsed:
+        for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
+            name = _call_name(call.func)
+            unsafe = name in {"os.system", "os.popen"}
+            if name.split(".")[-1] in {"run", "call", "check_call", "check_output", "Popen"}:
+                unsafe = unsafe or any(
+                    keyword.arg == "shell"
+                    and isinstance(keyword.value, ast.Constant)
+                    and keyword.value.value is True
+                    for keyword in call.keywords
+                )
+            if unsafe:
+                findings.append(
+                    f"{_relative_harness_path(asset, path)}:{call.lineno} "
+                    f"unsafe shell execution via {name}"
+                )
+    return findings
+
+
+def _path_traversal_findings(
+    asset: HarnessAsset, parsed: list[tuple[Path, ast.Module]]
+) -> list[str]:
+    findings: list[str] = []
+    for path, tree in parsed:
+        for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
+            name = _call_name(call.func)
+            terminal = name.split(".")[-1]
+            unsafe = terminal in {"extract", "extractall"} or name == "shutil.unpack_archive"
+            if terminal == "extractall" and any(
+                keyword.arg == "filter"
+                and isinstance(keyword.value, ast.Constant)
+                and keyword.value.value == "data"
+                for keyword in call.keywords
+            ):
+                unsafe = False
+            if unsafe:
+                findings.append(
+                    f"{_relative_harness_path(asset, path)}:{call.lineno} "
+                    "archive extraction lacks containment evidence"
+                )
+    return findings
+
+
+def _bare_exception_findings(
+    asset: HarnessAsset, parsed: list[tuple[Path, ast.Module]]
+) -> list[str]:
+    return [
+        f"{_relative_harness_path(asset, path)}:{node.lineno} bare except clause"
+        for path, tree in parsed
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ExceptHandler) and node.type is None
+    ]
+
+
+def _hardcoded_secret_findings(
+    asset: HarnessAsset, parsed: list[tuple[Path, ast.Module]]
+) -> list[str]:
+    findings: list[str] = []
+    secret_name = re.compile(
+        r"(?i)(?:^|_)(?:api_?)?(?:token|key|password|passwd|secret|credential)(?:$|_)"
+    )
+    placeholders = ("example", "placeholder", "replace", "test", "your-")
+    for path, tree in parsed:
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.Assign, ast.AnnAssign)) or node.value is None:
+                continue
+            if not isinstance(node.value, ast.Constant) or not isinstance(node.value.value, str):
+                continue
+            value = node.value.value
+            if len(value) < 8 or any(marker in value.lower() for marker in placeholders):
+                continue
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                for name in _assigned_names(target):
+                    if secret_name.search(name) and _looks_like_secret_value(
+                        name, value
+                    ):
+                        findings.append(
+                            f"{_relative_harness_path(asset, path)}:{node.lineno} "
+                            f"hard-coded secret in {name}"
+                        )
+    return findings
+
+
+def _looks_like_secret_value(name: str, value: str) -> bool:
+    normalized_name = name.upper().strip("_")
+    if normalized_name.startswith("ENV_") or normalized_name.endswith(
+        ("_URL", "_URI", "_ENDPOINT", "_PATH", "_FILE", "_DIR", "_ALPHABET")
+    ):
+        return False
+    if "COLLECTION_KEY" in normalized_name or value.startswith(("http://", "https://")):
+        return False
+    if re.match(
+        r"(?i)^(?:sk-(?:live|prod|proj)|gh[pousr]_|github_pat_|xox[baprs]-|AIza|eyJ)",
+        value,
+    ) or "PRIVATE KEY-----" in value:
+        return True
+    if normalized_name.endswith(("PASSWORD", "PASSWD")):
+        return len(value) >= 8
+    if len(value) < 20 or any(character.isspace() for character in value):
+        return False
+    if re.fullmatch(r"[A-Z][A-Z0-9_]+", value):
+        return False
+    character_classes = sum(
+        any(predicate(character) for character in value)
+        for predicate in (str.islower, str.isupper, str.isdigit)
+    )
+    character_classes += int(any(not character.isalnum() for character in value))
+    return character_classes >= 2
+
+
+def _unsafe_tempfile_findings(
+    asset: HarnessAsset, parsed: list[tuple[Path, ast.Module]]
+) -> list[str]:
+    findings: list[str] = []
+    for path, tree in parsed:
+        tempfile_aliases = {"tempfile"}
+        mktemp_aliases: set[str] = set()
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "tempfile":
+                        tempfile_aliases.add(alias.asname or alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module == "tempfile":
+                for alias in node.names:
+                    if alias.name == "mktemp":
+                        mktemp_aliases.add(alias.asname or alias.name)
+        for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
+            name = _call_name(call.func)
+            if name in mktemp_aliases or (
+                name.split(".")[-1] == "mktemp"
+                and name.split(".")[0] in tempfile_aliases
+            ):
+                findings.append(
+                    f"{_relative_harness_path(asset, path)}:{call.lineno} "
+                    "insecure tempfile.mktemp call"
+                )
+    return findings
+
+
+def _production_python_paths(package_root: Path) -> list[Path]:
+    return [
+        path
+        for path in sorted(package_root.rglob("*.py"))
+        if not _is_test_path(path, package_root)
+    ]
+
+
+def _relative_harness_path(asset: HarnessAsset, path: Path) -> str:
+    try:
+        return path.relative_to(Path(asset.path)).as_posix()
+    except ValueError:
+        return str(path)
 
 
 def _parse_python(source: str) -> ast.Module | None:
@@ -634,13 +1930,16 @@ def _has_structural_default_repl(
                     node for node in ast.walk(statement) if isinstance(node, ast.Call)
                 ):
                     called_name = _call_name(call.func).split(".")[-1]
+                    target_name = called_name
+                    if called_name in {"invoke", "forward"} and call.args:
+                        target_name = _call_name(call.args[0]).split(".")[-1]
                     if not any(
-                        token in called_name.lower() for token in ("repl", "prompt")
+                        token in target_name.lower() for token in ("repl", "prompt")
                     ):
                         continue
                     if any(
                         _definition_has_behavior(definition)
-                        for definition in definitions.get(called_name, [])
+                        for definition in definitions.get(target_name, [])
                     ):
                         return True
     return False
@@ -803,47 +2102,14 @@ def _normalise_capabilities(
     return set(capabilities)
 
 
-def _read_python_requires(setup_path: Path) -> str | None:
-    tree = _parse_python(_read_text(setup_path))
-    if tree is None:
-        return None
-    constants: dict[str, str] = {}
-    for node in tree.body:
-        if (
-            isinstance(node, (ast.Assign, ast.AnnAssign))
-            and isinstance(node.value, ast.Constant)
-            and isinstance(node.value.value, str)
-        ):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for target in targets:
-                if isinstance(target, ast.Name):
-                    constants[target.id] = node.value.value
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or _call_name(node.func).split(".")[-1] != "setup":
-            continue
-        for keyword in node.keywords:
-            if keyword.arg != "python_requires":
-                continue
-            if isinstance(keyword.value, ast.Constant) and isinstance(
-                keyword.value.value, str
-            ):
-                return keyword.value.value
-            if isinstance(keyword.value, ast.Name):
-                return constants.get(keyword.value.id)
-    return None
-
-
-def _python_floor_is_at_least_310(specifier: str | None) -> bool:
+def _python_310_is_supported(specifier: str | None) -> bool:
     if specifier is None:
         return False
-    lower_bounds = [
-        (int(major), int(minor))
-        for operator, major, minor in re.findall(
-            r"(>=|~=|>)\s*(\d+)\.(\d+)", specifier
-        )
-        if operator in {">=", "~="}
-    ]
-    return bool(lower_bounds) and max(lower_bounds) >= (3, 10)
+    try:
+        declared = SpecifierSet(specifier)
+    except InvalidSpecifier:
+        return False
+    return declared.contains("3.10", prereleases=True)
 
 
 def _capability_behavior_result(
@@ -1124,6 +2390,25 @@ def _result(
         severity,
         required,
         message,
+        tier=1,
+    )
+
+
+def _inventory_result(
+    asset: Asset,
+    check_id: str,
+    status: Status,
+    message: str,
+) -> CheckResult:
+    return CheckResult(
+        asset.asset_id,
+        check_id,
+        "inventory-integrity",
+        status,
+        Severity.INFO if status is Status.PASS else Severity.ERROR,
+        True,
+        message,
+        tier=0,
     )
 
 
@@ -1143,6 +2428,7 @@ def _harness_result(
         severity,
         required,
         message,
+        tier=1,
     )
 
 

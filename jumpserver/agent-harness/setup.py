@@ -15,7 +15,7 @@ setup(
         "Source": "https://github.com/cli-anything/cli-anything-jumpserver",
         "Tracker": "https://github.com/cli-anything/cli-anything-jumpserver/issues",
     },
-    python_requires=">=3.11",
+    python_requires=">=3.10",
     install_requires=[
         "click>=8.0",
         "requests>=2.28",
@@ -43,6 +43,7 @@ setup(
         "License :: OSI Approved :: MIT License",
         "Operating System :: OS Independent",
         "Programming Language :: Python :: 3",
+        "Programming Language :: Python :: 3.10",
         "Programming Language :: Python :: 3.11",
         "Topic :: System :: Systems Administration",
         "Topic :: Security",

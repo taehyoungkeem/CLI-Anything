@@ -29,10 +29,17 @@ from auditlib.execution import (
     redact_command,
     run_checked,
 )
-from auditlib.models import AuditReport, CheckResult, Severity, Status
+from auditlib.models import (
+    AuditReport,
+    CheckResult,
+    Severity,
+    Status,
+    qualify_duplicate_asset_ids,
+)
 from auditlib.reporting import render_json, render_markdown
 from auditlib.validation import (
     infer_harness_capabilities,
+    validate_inventory,
     validate_harness,
     validate_skill,
 )
@@ -103,7 +110,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     repo_root = args.repo_root.expanduser().resolve()
     codex_home = args.codex_home.expanduser().resolve()
     policy = _load_policy(POLICY_PATH)
-    assets = _discover_assets(repo_root, codex_home, policy)
+    assets = list(
+        qualify_duplicate_asset_ids(_discover_assets(repo_root, codex_home, policy))
+    )
     harnesses = [asset for asset in assets if isinstance(asset, HarnessAsset)]
     selected = _selected_harnesses(parser, harnesses, args.select, args.mode)
 
@@ -238,6 +247,7 @@ def _static_checks(
 ) -> list[CheckResult]:
     checks: list[CheckResult] = []
     for asset in assets:
+        checks.extend(validate_inventory(asset, assets))
         if isinstance(asset, SkillAsset):
             checks.extend(validate_skill(asset, policy))
         else:

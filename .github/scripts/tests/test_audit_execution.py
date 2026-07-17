@@ -40,26 +40,57 @@ def _harness(repo_root: Path, name: str = "demo") -> Path:
         f"    name='cli-anything-{name}',\n"
         "    version='0.1.0',\n"
         "    python_requires='>=3.10',\n"
+        "    install_requires=['click>=8'],\n"
         "    entry_points={'console_scripts': [\n"
         f"        'cli-anything-{name}=cli_anything.{name}.{name}_cli:cli',\n"
         "    ]},\n"
         ")\n",
     )
     _write(package / "__init__.py")
+    _write(package / "__main__.py", f"from .{name}_cli import cli\ncli()\n")
+    _write(package / "core" / "__init__.py")
+    _write(package / "utils" / "__init__.py")
     _write(
         package / f"{name}_cli.py",
+        "import json\n"
         "import click\n\n"
         "@click.group(invoke_without_command=True)\n"
         "@click.option('--json', 'json_output', is_flag=True)\n"
         "@click.pass_context\n"
         "def cli(ctx, json_output):\n"
+        "    if json_output:\n"
+        "        click.echo(json.dumps({'status': 'ready'}))\n"
         "    if ctx.invoked_subcommand is None:\n"
         "        run_repl()\n\n"
         "def run_repl():\n"
         "    return input('> ')\n",
     )
     _write(package / "README.md", "Interactive fixture REPL with JSON output.\n")
-    _write(package / "tests" / "test_core.py", "def test_core():\n    assert 2 + 2 == 4\n")
+    _write(
+        package / "tests" / "test_core.py",
+        "import os\n"
+        "import shutil\n"
+        "import sys\n\n"
+        "def _resolve_cli(name):\n"
+        "    force = os.environ.get('CLI_ANYTHING_FORCE_INSTALLED', '') == '1'\n"
+        "    installed = shutil.which(name)\n"
+        "    if installed:\n"
+        "        return [installed]\n"
+        "    if force:\n"
+        "        raise RuntimeError('installed command missing')\n"
+        "    return [sys.executable, '-m', 'cli_anything.demo']\n\n"
+        "def test_core():\n"
+        "    assert 2 + 2 == 4\n",
+    )
+    skill = (
+        "---\n"
+        f'name: "cli-anything-{name}"\n'
+        "description: Use when exercising the fixture harness.\n"
+        "---\n\n"
+        "# Fixture\n"
+    )
+    _write(package / "skills" / "SKILL.md", skill)
+    _write(repo_root / "skills" / f"cli-anything-{name}" / "SKILL.md", skill)
     return harness
 
 
@@ -1130,3 +1161,205 @@ def test_ci_runs_audit_tests_and_always_uploads_static_reports():
     assert "--allow-unisolated-execution" not in text
     assert "if: always()" in text
     assert "actions/upload-artifact@v4" in text
+
+
+def test_static_reports_survive_duplicate_symlink_and_broken_skill_evidence(
+    tmp_path,
+):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    _skill(repo_root, "duplicate")
+    _write(
+        codex_home / "skills" / "duplicate" / "SKILL.md",
+        "---\n"
+        "name: duplicate\n"
+        "description: Use when testing duplicate active skills.\n"
+        "---\n",
+    )
+    _write(
+        repo_root / "skills" / "broken-reference" / "SKILL.md",
+        "---\n"
+        "name: broken-reference\n"
+        "description: Use when testing missing resources.\n"
+        "---\n\n"
+        "Read [missing](references/missing.md).\n",
+    )
+    _write(
+        repo_root / "skills" / "broken-helper" / "SKILL.md",
+        "---\n"
+        "name: broken-helper\n"
+        "description: Use when testing helper syntax.\n"
+        "---\n",
+    )
+    _write(
+        repo_root / "skills" / "broken-helper" / "scripts" / "broken.py",
+        "def broken(:\n",
+    )
+    _write(
+        codex_home / "skills" / "invalid-agent" / "SKILL.md",
+        "---\n"
+        "name: invalid-agent\n"
+        "description: Use when testing invalid Codex metadata.\n"
+        "---\n",
+    )
+    _write(
+        codex_home / "skills" / "invalid-agent" / "agents" / "openai.yaml",
+        "interface: [unterminated\n",
+    )
+    outside = tmp_path / "outside" / "escaped"
+    _write(
+        outside / "SKILL.md",
+        "---\n"
+        "name: escaped\n"
+        "description: Use when testing escaped skills.\n"
+        "---\n",
+    )
+    (codex_home / "skills").mkdir(parents=True, exist_ok=True)
+    (codex_home / "skills" / "escaped").symlink_to(
+        outside, target_is_directory=True
+    )
+    json_out = tmp_path / "static.json"
+    markdown_out = tmp_path / "static.md"
+
+    exit_code = audit_main(
+        _cli_args(
+            repo_root,
+            codex_home,
+            "static",
+            json_out,
+            markdown_out,
+        )
+    )
+
+    assert exit_code == 1
+    assert json_out.is_file()
+    assert markdown_out.is_file()
+    payload = json.loads(json_out.read_text(encoding="utf-8"))
+    duplicate_assets = [
+        asset for asset in payload["assets"] if asset["logical_id"] == "skill:duplicate"
+    ]
+    assert len(duplicate_assets) == 2
+    assert all(asset["asset_id"].startswith("skill:duplicate@") for asset in duplicate_assets)
+    checks = payload["checks"]
+    duplicate_ids = {asset["asset_id"] for asset in duplicate_assets}
+    assert {
+        check["asset_id"]
+        for check in checks
+        if check["check_id"] == "inventory-logical-id"
+        and check["status"] == "FAIL"
+    } == duplicate_ids
+    assert any(
+        check["check_id"] == "inventory-symlink"
+        and check["asset_id"].startswith("skill:escaped")
+        and check["status"] == "FAIL"
+        for check in checks
+    )
+    assert any(
+        check["check_id"] == "skill-references"
+        and check["asset_id"].startswith("skill:broken-reference")
+        and check["status"] == "FAIL"
+        for check in checks
+    )
+    assert any(
+        check["check_id"] == "skill-helper-syntax"
+        and check["asset_id"].startswith("skill:broken-helper")
+        and check["status"] == "FAIL"
+        for check in checks
+    )
+    agent_failures = [
+        check
+        for check in checks
+        if check["check_id"] == "openai-agent-config"
+        and check["status"] == "FAIL"
+    ]
+    assert any("missing agents/openai.yaml" in check["message"] for check in agent_failures)
+    assert any("openai.yaml is invalid" in check["message"] for check in agent_failures)
+    tier0_by_asset = {
+        asset["asset_id"]: {
+            check["check_id"]
+            for check in checks
+            if check["asset_id"] == asset["asset_id"] and check["tier"] == 0
+        }
+        for asset in payload["assets"]
+    }
+    assert all(len(check_ids) == 4 for check_ids in tier0_by_asset.values())
+
+
+def test_static_harness_failures_and_each_security_class_still_write_reports(
+    tmp_path,
+):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    harness = _harness(repo_root)
+    setup = harness / "setup.py"
+    setup.write_text(
+        "from setuptools import setup\n"
+        "setup(\n"
+        "    name='cli-anything-demo',\n"
+        "    version='1.0.0',\n"
+        "    python_requires='>=3.10',\n"
+        "    entry_points={'console_scripts': [\n"
+        "        'cli-anything-demo=cli_anything.demo.missing:main',\n"
+        "    ]},\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    _write(
+        harness / "cli_anything" / "demo" / "skills" / "SKILL.md",
+        "---\nname: cli-anything-demo\ndescription: Use for demo tasks.\n---\nsource\n",
+    )
+    _write(
+        repo_root / "skills" / "cli-anything-demo" / "SKILL.md",
+        "---\nname: cli-anything-demo\ndescription: Use for demo tasks.\n---\nstale\n",
+    )
+    _write(
+        harness / "cli_anything" / "demo" / "core" / "unsafe.py",
+        "import subprocess\n"
+        "import tempfile\n"
+        "import xml.etree.ElementTree as ET\n"
+        "import zipfile\n"
+        "API_SECRET = 'sk-live-hard-coded-value'\n\n"
+        "def unsafe(path, output, command):\n"
+        "    try:\n"
+        "        ET.parse(path)\n"
+        "        subprocess.run(command, shell=True)\n"
+        "        with zipfile.ZipFile(path) as bundle:\n"
+        "            bundle.extractall(output)\n"
+        "        return tempfile.mktemp()\n"
+        "    except:\n"
+        "        return None\n",
+    )
+    codex_home.mkdir()
+    json_out = tmp_path / "harness-static.json"
+    markdown_out = tmp_path / "harness-static.md"
+
+    exit_code = audit_main(
+        _cli_args(
+            repo_root,
+            codex_home,
+            "static",
+            json_out,
+            markdown_out,
+        )
+    )
+
+    assert exit_code == 1
+    assert json_out.is_file()
+    assert markdown_out.is_file()
+    checks = json.loads(json_out.read_text(encoding="utf-8"))["checks"]
+    failures = {
+        check["check_id"]
+        for check in checks
+        if check["asset_id"] == "harness:demo" and check["status"] == "FAIL"
+    }
+    assert {
+        "entry-point",
+        "dependency-metadata",
+        "skill-mirror",
+        "security-unsafe-xml",
+        "security-shell-execution",
+        "security-path-traversal",
+        "security-bare-exception",
+        "security-hardcoded-secret",
+        "security-unsafe-tempfile",
+    } <= failures

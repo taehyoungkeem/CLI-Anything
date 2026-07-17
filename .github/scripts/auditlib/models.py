@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Sequence
 
@@ -32,14 +32,26 @@ class Asset:
     kind: str
     path: str
     owner: str
+    logical_id: str | None = field(default=None, kw_only=True)
+
+    def __post_init__(self) -> None:
+        if self.logical_id is None:
+            object.__setattr__(self, "logical_id", self.asset_id)
+
+    @property
+    def editable(self) -> bool:
+        """Whether audit policy permits direct edits to this asset."""
+        return self.owner in {"personal", "repository"}
 
     def to_dict(self) -> dict[str, object]:
         """Return a JSON-ready representation with stable key order."""
         return {
             "asset_id": self.asset_id,
             "kind": self.kind,
+            "logical_id": self.logical_id,
             "owner": self.owner,
             "path": self.path,
+            "editable": self.editable,
         }
 
 
@@ -56,6 +68,7 @@ class CheckResult:
     message: str
     command: Sequence[str] = ()
     execution_context: str | None = None
+    tier: int | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "command", tuple(str(part) for part in self.command))
@@ -72,7 +85,43 @@ class CheckResult:
             "required": self.required,
             "severity": self.severity.value,
             "status": self.status.value,
+            "tier": self.tier,
         }
+
+
+def qualify_duplicate_asset_ids(assets: Sequence[Asset]) -> tuple[Asset, ...]:
+    """Path-qualify colliding IDs while retaining each logical identity."""
+    grouped: dict[str, list[Asset]] = {}
+    for asset in assets:
+        grouped.setdefault(asset.asset_id, []).append(asset)
+
+    qualified: list[Asset] = []
+    for asset_id, group in grouped.items():
+        if len(group) == 1:
+            asset = group[0]
+            if asset.logical_id is None:
+                asset = replace(asset, logical_id=asset_id)
+            qualified.append(asset)
+            continue
+
+        ordered = sorted(
+            group,
+            key=lambda asset: (asset.path, asset.kind, asset.owner, repr(asset)),
+        )
+        path_counts: dict[str, int] = {}
+        for asset in ordered:
+            qualifier = asset.path.replace("\\", "/")
+            count = path_counts.get(qualifier, 0) + 1
+            path_counts[qualifier] = count
+            suffix = "" if count == 1 else f"#{count}"
+            qualified.append(
+                replace(
+                    asset,
+                    asset_id=f"{asset_id}@{qualifier}{suffix}",
+                    logical_id=asset_id,
+                )
+            )
+    return tuple(qualified)
 
 
 @dataclass(frozen=True)
@@ -83,19 +132,51 @@ class AuditReport:
     checks: Sequence[CheckResult]
 
     def __post_init__(self) -> None:
-        assets = tuple(self.assets)
-        seen: set[str] = set()
-        duplicate_ids: set[str] = set()
-        for asset in assets:
-            if asset.asset_id in seen:
-                duplicate_ids.add(asset.asset_id)
-            seen.add(asset.asset_id)
-        if duplicate_ids:
-            duplicates = ", ".join(sorted(duplicate_ids))
-            raise ValueError(f"duplicate asset IDs: {duplicates}")
+        original_assets = tuple(self.assets)
+        collisions = {
+            asset_id
+            for asset_id in {asset.asset_id for asset in original_assets}
+            if sum(asset.asset_id == asset_id for asset in original_assets) > 1
+        }
+        assets = qualify_duplicate_asset_ids(original_assets)
+        checks: list[CheckResult] = []
+        duplicate_targets = {
+            logical_id: tuple(
+                asset.asset_id
+                for asset in assets
+                if asset.logical_id == logical_id
+            )
+            for logical_id in collisions
+        }
+        for check in self.checks:
+            targets = duplicate_targets.get(check.asset_id, (check.asset_id,))
+            checks.extend(replace(check, asset_id=target) for target in targets)
+
+        existing_identity_checks = {
+            check.asset_id
+            for check in checks
+            if check.check_id == "inventory-logical-id"
+        }
+        for logical_id, target_ids in sorted(duplicate_targets.items()):
+            evidence = ", ".join(target_ids)
+            for target_id in target_ids:
+                if target_id in existing_identity_checks:
+                    continue
+                checks.append(
+                    CheckResult(
+                        target_id,
+                        "inventory-logical-id",
+                        "inventory-integrity",
+                        Status.FAIL,
+                        Severity.ERROR,
+                        True,
+                        f"Duplicate logical ID {logical_id!r}: {evidence}",
+                        tier=0,
+                    )
+                )
 
         object.__setattr__(self, "assets", assets)
-        object.__setattr__(self, "checks", tuple(self.checks))
+        object.__setattr__(self, "checks", tuple(checks))
 
     @property
     def exit_code(self) -> int:
@@ -131,6 +212,7 @@ class AuditReport:
                 check.message,
                 tuple(check.command),
                 check.execution_context or "",
+                check.tier if check.tier is not None else 99,
             ),
         )
         return {

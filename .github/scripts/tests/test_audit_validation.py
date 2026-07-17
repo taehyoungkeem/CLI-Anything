@@ -1,11 +1,19 @@
 from pathlib import Path
 
 import pytest
+import auditlib.validation as validation
 
-from auditlib.discovery import HarnessAsset, SkillAsset, hash_tree
-from auditlib.models import Severity, Status
+from auditlib.discovery import (
+    HarnessAsset,
+    SkillAsset,
+    SkillRoot,
+    discover_skills,
+    hash_tree,
+)
+from auditlib.models import Severity, Status, qualify_duplicate_asset_ids
 from auditlib.validation import (
     infer_harness_capabilities,
+    validate_inventory,
     validate_harness,
     validate_skill,
 )
@@ -69,6 +77,10 @@ def _runtime_result(results):
     return next(result for result in results if result.check_id == "skill-runtime")
 
 
+def _check(results, check_id):
+    return next(result for result in results if result.check_id == check_id)
+
+
 def _harness(
     tmp_path: Path,
     cli_source: str,
@@ -91,7 +103,8 @@ def _harness(
         path=str(harness),
         owner="repository",
         package_name="demo",
-        resolved_path=str(harness.resolve()),
+        resolved_root=str(harness.resolve()),
+        source_root=str(tmp_path),
         setup_path=str(harness / "setup.py"),
         content_hash=hash_tree(harness),
     )
@@ -106,7 +119,8 @@ def _repository_harness(harness_root: Path) -> HarnessAsset:
         path=str(harness_root),
         owner="repository",
         package_name=package_name,
-        resolved_path=str(harness_root.resolve()),
+        resolved_root=str(harness_root.resolve()),
+        source_root=str(REPOSITORY_ROOT),
         setup_path=str(harness_root / "setup.py"),
         content_hash="not-used-by-validation",
     )
@@ -132,6 +146,72 @@ VALID_README = (
 )
 
 
+def test_tier0_emits_all_inventory_checks_for_every_asset(tmp_path):
+    asset, _ = _harness(tmp_path, VALID_CLI, readme=VALID_README)
+
+    results = validate_inventory(asset, [asset])
+    by_id = {result.check_id: result for result in results}
+
+    assert set(by_id) == {
+        "inventory-containment",
+        "inventory-logical-id",
+        "inventory-symlink",
+        "inventory-ownership",
+    }
+    assert {result.tier for result in results} == {0}
+    assert {result.status for result in results} == {Status.PASS}
+
+
+def test_tier0_reports_symlink_escape_without_stopping_other_checks(tmp_path):
+    root = tmp_path / "skills"
+    outside = tmp_path / "outside" / "escaped"
+    _write(
+        outside / "SKILL.md",
+        "---\nname: escaped\ndescription: Use when testing escapes.\n---\n",
+    )
+    root.mkdir()
+    (root / "escaped").symlink_to(outside, target_is_directory=True)
+    asset = discover_skills(
+        [SkillRoot(root, "system-managed", "openai-codex")]
+    )[0]
+
+    results = validate_inventory(asset, [asset])
+    by_id = {result.check_id: result for result in results}
+
+    assert by_id["inventory-containment"].status is Status.FAIL
+    assert by_id["inventory-symlink"].status is Status.FAIL
+    assert "escapes" in by_id["inventory-symlink"].message
+    assert by_id["inventory-ownership"].status is Status.PASS
+    assert "managed/read-only" in by_id["inventory-ownership"].message
+
+
+def test_tier0_duplicate_logical_ids_fail_each_qualified_asset(tmp_path):
+    first = _skill(
+        tmp_path,
+        "name: duplicate\ndescription: Use when testing duplicates.\n",
+        directory="duplicate",
+        prefix=tmp_path / "one",
+    )
+    second = _skill(
+        tmp_path,
+        "name: duplicate\ndescription: Use when testing duplicates.\n",
+        directory="duplicate",
+        prefix=tmp_path / "two",
+    )
+    assets = qualify_duplicate_asset_ids([first, second])
+
+    checks = [
+        result
+        for asset in assets
+        for result in validate_inventory(asset, assets)
+        if result.check_id == "inventory-logical-id"
+    ]
+
+    assert len(checks) == 2
+    assert {check.status for check in checks} == {Status.FAIL}
+    assert all("duplicate" in check.message.lower() for check in checks)
+
+
 def test_standard_allows_compatibility_and_string_metadata(tmp_path):
     asset = _skill(
         tmp_path,
@@ -146,6 +226,138 @@ def test_standard_allows_compatibility_and_string_metadata(tmp_path):
     result = _standard_result(validate_skill(asset, POLICY))
 
     assert result.status is Status.PASS
+
+
+def test_skill_tier1_emits_every_required_static_check(tmp_path):
+    asset = _skill(
+        tmp_path,
+        "name: fixture-skill\n"
+        "description: Use when validating fixture skill coverage.\n",
+    )
+
+    results = validate_skill(asset, POLICY)
+
+    assert {
+        "skill-frontmatter",
+        "skill-runtime",
+        "skill-name",
+        "skill-trigger",
+        "skill-length",
+        "skill-references",
+        "skill-helper-syntax",
+        "openai-agent-config",
+        "openai-quick-validator-availability",
+        "openai-quick-validator-result",
+        "progressive-disclosure",
+    } <= {result.check_id for result in results}
+    assert {result.tier for result in results} == {1}
+
+
+def test_skill_broken_local_reference_is_a_failure_row(tmp_path):
+    asset = _skill(
+        tmp_path,
+        "name: fixture-skill\n"
+        "description: Use when validating local references.\n",
+        body="Read [the missing guide](references/missing.md).\n",
+    )
+
+    result = _check(validate_skill(asset, POLICY), "skill-references")
+
+    assert result.status is Status.FAIL
+    assert "references/missing.md" in result.message
+
+
+def test_skill_invalid_python_helper_syntax_is_a_failure_row(tmp_path):
+    asset = _skill(
+        tmp_path,
+        "name: fixture-skill\n"
+        "description: Use when validating helper scripts.\n",
+    )
+    _write(Path(asset.path) / "scripts" / "broken.py", "def broken(:\n")
+
+    result = _check(validate_skill(asset, POLICY), "skill-helper-syntax")
+
+    assert result.status is Status.FAIL
+    assert "broken.py" in result.message
+    assert "syntax" in result.message.lower()
+
+
+def test_personal_codex_skill_missing_agent_config_is_a_failure_row(tmp_path):
+    asset = _skill(
+        tmp_path,
+        "name: fixture-skill\n"
+        "description: Use when validating Codex metadata.\n",
+        owner="personal",
+        required_profile="openai-codex",
+    )
+
+    result = _check(validate_skill(asset, POLICY), "openai-agent-config")
+
+    assert result.status is Status.FAIL
+    assert "agents/openai.yaml" in result.message
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "interface: [not-a-mapping\n",
+        "interface:\n  display_name: Fixture\n  short_description: 42\n",
+        (
+            "interface:\n"
+            "  display_name: Fixture\n"
+            "  short_description: Fixture helper\n"
+            "  icon_small: ./assets/missing.svg\n"
+        ),
+    ],
+)
+def test_invalid_openai_agent_config_is_a_failure_row(tmp_path, content):
+    asset = _skill(
+        tmp_path,
+        "name: fixture-skill\n"
+        "description: Use when validating Codex metadata.\n",
+        owner="personal",
+        required_profile="openai-codex",
+    )
+    _write(Path(asset.path) / "agents" / "openai.yaml", content)
+
+    result = _check(validate_skill(asset, POLICY), "openai-agent-config")
+
+    assert result.status is Status.FAIL
+    assert "openai.yaml" in result.message
+
+
+def test_openai_quick_validator_unavailability_is_blocked(tmp_path, monkeypatch):
+    asset = _skill(
+        tmp_path,
+        "name: fixture-skill\n"
+        "description: Use when validating installed quick-validator handling.\n",
+        owner="personal",
+        required_profile="openai-codex",
+    )
+    _write(
+        Path(asset.path) / "agents" / "openai.yaml",
+        "interface:\n  display_name: Fixture\n  short_description: Fixture helper\n",
+    )
+    monkeypatch.setattr(validation, "_load_openai_quick_validator", lambda: None)
+
+    results = validate_skill(asset, POLICY)
+
+    assert _check(
+        results, "openai-quick-validator-availability"
+    ).status is Status.BLOCKED
+    assert _check(results, "openai-quick-validator-result").status is Status.BLOCKED
+
+
+def test_skill_trigger_description_requires_actionable_when_to_use_signal(tmp_path):
+    asset = _skill(
+        tmp_path,
+        "name: fixture-skill\n"
+        "description: A generic fixture with no invocation guidance.\n",
+    )
+
+    result = _check(validate_skill(asset, POLICY), "skill-trigger")
+
+    assert result.status is Status.FAIL
 
 
 def test_standard_rejects_top_level_version(tmp_path):
@@ -408,7 +620,7 @@ def test_namespace_init_is_always_a_pep420_failure(tmp_path):
     assert result.status is Status.FAIL
 
 
-def test_python_floor_below_310_is_a_failure(tmp_path):
+def test_python_310_satisfies_an_older_declared_floor(tmp_path):
     asset, _ = _harness(
         tmp_path,
         VALID_CLI,
@@ -422,8 +634,37 @@ def test_python_floor_below_310_is_a_failure(tmp_path):
         if result.check_id == "python-floor"
     )
 
+    assert result.status is Status.PASS
+    assert "Python 3.10 satisfies" in result.message
+
+
+def test_python_310_must_satisfy_declared_specifier(tmp_path):
+    asset, _ = _harness(
+        tmp_path,
+        VALID_CLI,
+        readme=VALID_README,
+        python_requires=">=3.11",
+    )
+
+    result = _check(
+        validate_harness(asset, infer_harness_capabilities(asset)),
+        "python-floor",
+    )
+
     assert result.status is Status.FAIL
-    assert ">=3.10" in result.message
+    assert "Python 3.10" in result.message
+
+
+def test_jumpserver_metadata_exactly_supports_python_310():
+    setup_file = REPOSITORY_ROOT / "jumpserver" / "agent-harness" / "setup.py"
+    asset = _repository_harness(setup_file.parent)
+
+    result = _check(validate_harness(asset, ()), "python-floor")
+    text = setup_file.read_text(encoding="utf-8")
+
+    assert 'python_requires=">=3.10"' in text
+    assert '"Programming Language :: Python :: 3.10"' in text
+    assert result.status is Status.PASS
 
 
 @pytest.mark.parametrize(
@@ -491,6 +732,182 @@ def cli():
 
     assert by_id["json-output"].status is Status.FAIL
     assert by_id["default-repl"].status is Status.FAIL
+
+
+def test_harness_tier1_emits_complete_static_check_matrix(tmp_path):
+    asset, _ = _harness(tmp_path, VALID_CLI, readme=VALID_README)
+
+    results = validate_harness(asset, infer_harness_capabilities(asset))
+
+    assert {
+        "harness-structure",
+        "harness-python-syntax",
+        "pep420-namespace",
+        "entry-point",
+        "python-floor",
+        "dependency-metadata",
+        "skill-mirror",
+        "click-groups",
+        "json-output",
+        "default-repl",
+        "session-locking",
+        "installed-resolver",
+        "backend-documentation",
+        "security-unsafe-xml",
+        "security-shell-execution",
+        "security-path-traversal",
+        "security-bare-exception",
+        "security-hardcoded-secret",
+        "security-unsafe-tempfile",
+    } <= {result.check_id for result in results}
+    assert {result.tier for result in results} == {1}
+
+
+def test_entry_point_dependency_and_skill_mirror_failures_are_rows(tmp_path):
+    asset, package = _harness(tmp_path, VALID_CLI, readme=VALID_README)
+    setup = Path(asset.setup_path)
+    setup.write_text(
+        "from setuptools import setup\n"
+        "setup(\n"
+        "    name='cli-anything-demo',\n"
+        "    version='1.0.0',\n"
+        "    python_requires='>=3.10',\n"
+        "    entry_points={'console_scripts': [\n"
+        "        'cli-anything-demo=cli_anything.demo.missing:main',\n"
+        "    ]},\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    _write(
+        package / "skills" / "SKILL.md",
+        "---\nname: cli-anything-demo\ndescription: Use for demo work.\n---\nsource\n",
+    )
+    _write(
+        tmp_path / "skills" / "cli-anything-demo" / "SKILL.md",
+        "---\nname: cli-anything-demo\ndescription: Use for demo work.\n---\nstale\n",
+    )
+
+    by_id = {
+        result.check_id: result
+        for result in validate_harness(asset, infer_harness_capabilities(asset))
+    }
+
+    assert by_id["entry-point"].status is Status.FAIL
+    assert by_id["dependency-metadata"].status is Status.FAIL
+    assert by_id["skill-mirror"].status is Status.FAIL
+
+
+@pytest.mark.parametrize("dispatch", ["ctx.invoke(repl)", "ctx.forward(repl)"])
+def test_default_repl_accepts_click_context_dispatch_target(tmp_path, dispatch):
+    source = f"""\
+import click
+
+@click.group(invoke_without_command=True)
+@click.option("--json", is_flag=True)
+@click.pass_context
+def cli(ctx, json):
+    if ctx.invoked_subcommand is None:
+        {dispatch}
+
+@cli.command()
+def repl():
+    return input("> ")
+"""
+    asset, _ = _harness(tmp_path, source, readme=VALID_README)
+
+    capabilities = infer_harness_capabilities(asset)
+
+    assert "repl" in capabilities
+    assert _check(validate_harness(asset, capabilities), "default-repl").status is Status.PASS
+
+
+@pytest.mark.parametrize(
+    "harness_path",
+    [
+        "3MF/agent-harness",
+        "cloudcompare/agent-harness",
+    ],
+)
+def test_real_repository_context_invoke_default_repl(harness_path):
+    asset = _repository_harness(REPOSITORY_ROOT / harness_path)
+
+    capabilities = infer_harness_capabilities(asset)
+
+    assert "repl" in capabilities
+    assert _check(validate_harness(asset, capabilities), "default-repl").status is Status.PASS
+
+
+@pytest.mark.parametrize(
+    ("source", "check_id"),
+    [
+        (
+            "import xml.etree.ElementTree as ET\n"
+            "def load_xml(path):\n    return ET.parse(path)\n",
+            "security-unsafe-xml",
+        ),
+        (
+            "import subprocess\n"
+            "def run(command):\n    return subprocess.run(command, shell=True)\n",
+            "security-shell-execution",
+        ),
+        (
+            "import zipfile\n"
+            "def unpack(archive, output):\n"
+            "    with zipfile.ZipFile(archive) as bundle:\n"
+            "        bundle.extractall(output)\n",
+            "security-path-traversal",
+        ),
+        (
+            "def swallow():\n"
+            "    try:\n        return work()\n"
+            "    except:\n        return None\n",
+            "security-bare-exception",
+        ),
+        (
+            "API_SECRET = 'sk-live-hard-coded-value'\n",
+            "security-hardcoded-secret",
+        ),
+        (
+            "import tempfile\n"
+            "def temporary_name():\n    return tempfile.mktemp()\n",
+            "security-unsafe-tempfile",
+        ),
+    ],
+)
+def test_each_static_security_class_reports_ast_evidence(tmp_path, source, check_id):
+    asset, package = _harness(tmp_path, VALID_CLI, readme=VALID_README)
+    _write(package / "core" / "unsafe_fixture.py", source)
+
+    result = _check(
+        validate_harness(asset, infer_harness_capabilities(asset)),
+        check_id,
+    )
+
+    assert result.status is Status.FAIL
+    assert "unsafe_fixture.py" in result.message
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "ENV_API_KEY = 'ANYGEN_API_KEY'\n",
+        "OAUTH_TOKEN_URL = 'https://example.invalid/oauth/token'\n",
+        "_COLLECTION_KEY = 'assemblies'\n",
+        "KEY_ALPHABET = '23456789ABCDEFGHIJKLMNPQRSTUVWXYZ'\n",
+    ],
+)
+def test_secret_scanner_ignores_identifiers_and_nonsecret_key_constants(
+    tmp_path, source
+):
+    asset, package = _harness(tmp_path, VALID_CLI, readme=VALID_README)
+    _write(package / "core" / "safe_constant.py", source)
+
+    result = _check(
+        validate_harness(asset, infer_harness_capabilities(asset)),
+        "security-hardcoded-secret",
+    )
+
+    assert result.status is Status.PASS
 
 
 @pytest.mark.parametrize(

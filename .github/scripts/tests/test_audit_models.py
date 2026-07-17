@@ -62,12 +62,28 @@ def test_json_is_stable_regardless_of_input_order():
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_duplicate_asset_ids_are_rejected_regardless_of_input_order(reverse):
+def test_duplicate_asset_ids_are_path_qualified_and_reported(reverse):
     personal = Asset("skill:a", "skill", "/tmp/personal/a", "personal")
     managed = Asset("skill:a", "skill", "/tmp/managed/a", "plugin-managed")
     assets = [personal, managed]
     if reverse:
         assets.reverse()
 
-    with pytest.raises(ValueError, match=r"^duplicate asset IDs: skill:a$"):
-        AuditReport(assets, [])
+    report = AuditReport(assets, [])
+    payload = report.to_dict()
+
+    assert [asset["asset_id"] for asset in payload["assets"]] == [
+        "skill:a@/tmp/managed/a",
+        "skill:a@/tmp/personal/a",
+    ]
+    assert {asset["logical_id"] for asset in payload["assets"]} == {"skill:a"}
+    duplicate_checks = [
+        check
+        for check in payload["checks"]
+        if check["check_id"] == "inventory-logical-id"
+    ]
+    assert len(duplicate_checks) == 2
+    assert {check["status"] for check in duplicate_checks} == {"FAIL"}
+    assert {check["tier"] for check in duplicate_checks} == {0}
+    assert render_json(report)
+    assert "Duplicate logical ID" in render_markdown(report)

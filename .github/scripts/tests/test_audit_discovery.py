@@ -1,6 +1,12 @@
 from pathlib import Path
 
-from auditlib.discovery import SkillRoot, discover_harnesses, discover_skills, hash_tree
+from auditlib.discovery import (
+    HarnessAsset,
+    SkillRoot,
+    discover_harnesses,
+    discover_skills,
+    hash_tree,
+)
 from auditlib.models import AuditReport
 
 
@@ -188,6 +194,71 @@ def test_harness_package_name_comes_from_cli_anything_subpackage(tmp_path):
 
     assert asset.asset_id == "harness:friendly-name"
     assert asset.package_name == "actual_package"
+
+
+def test_harness_discovery_populates_and_round_trips_static_metadata(tmp_path):
+    harness = tmp_path / "demo-app" / "agent-harness"
+    package = harness / "cli_anything" / "demo_app"
+    _write(
+        harness / "setup.py",
+        "from setuptools import setup\n"
+        "VERSION = '2.3.4'\n"
+        "setup(\n"
+        "    name='cli-anything-demo-app',\n"
+        "    version=VERSION,\n"
+        "    python_requires='>=3.10',\n"
+        "    install_requires=['click>=8', 'PyYAML>=6'],\n"
+        "    entry_points={'console_scripts': [\n"
+        "        'cli-anything-demo-app=cli_anything.demo_app.demo_app_cli:main',\n"
+        "    ]},\n"
+        ")\n",
+    )
+    _write(package / "demo_app_cli.py", "def main():\n    return 0\n")
+    _write(package / "tests" / "test_core.py", "def test_core():\n    assert True\n")
+    packaged_skill = package / "skills" / "SKILL.md"
+    _write(
+        packaged_skill,
+        "---\nname: cli-anything-demo-app\ndescription: Use for demo tasks.\n---\n",
+    )
+    canonical_skill = tmp_path / "skills" / "cli-anything-demo-app" / "SKILL.md"
+    _write(
+        canonical_skill,
+        packaged_skill.read_text(encoding="utf-8"),
+    )
+    _write(
+        harness / "e2e.backend.json",
+        '{"backend_type": "local-http-server"}\n',
+    )
+
+    asset = discover_harnesses(tmp_path)[0]
+    record = asset.to_dict()
+
+    assert asset.declared_version == "2.3.4"
+    assert asset.python_requires == ">=3.10"
+    assert asset.entry_point == (
+        "cli-anything-demo-app=cli_anything.demo_app.demo_app_cli:main"
+    )
+    assert asset.dependencies == ("click>=8", "PyYAML>=6")
+    assert asset.test_files == (str(package / "tests" / "test_core.py"),)
+    assert asset.canonical_skill == str(canonical_skill)
+    assert asset.packaged_skill == str(packaged_skill)
+    assert asset.backend_type == "local-http-server"
+    assert record["resolved_root"] == str(harness.resolve())
+    assert {
+        "package_name",
+        "resolved_root",
+        "setup_path",
+        "content_hash",
+        "declared_version",
+        "python_requires",
+        "entry_point",
+        "dependencies",
+        "test_files",
+        "canonical_skill",
+        "packaged_skill",
+        "backend_type",
+    } <= record.keys()
+    assert HarnessAsset.from_dict(record) == asset
 
 
 def test_tree_hash_changes_when_resource_changes(tmp_path):

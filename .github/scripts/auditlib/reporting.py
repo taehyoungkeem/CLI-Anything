@@ -44,6 +44,7 @@ def _check_sort_key(check: CheckResult) -> tuple[object, ...]:
         check.message,
         tuple(check.command),
         check.execution_context or "",
+        check.tier if check.tier is not None else 99,
     )
 
 
