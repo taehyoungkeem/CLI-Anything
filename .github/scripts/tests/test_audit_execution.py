@@ -120,6 +120,7 @@ def _allowed_probe(
     *,
     asset_id="harness:fixture",
     required_environment=(),
+    secret_environment=(),
     required_services=(),
 ):
     probe = ProbeSpec(
@@ -130,6 +131,7 @@ def _allowed_probe(
         required_executables=(str(command[0]),),
         required_environment=tuple(required_environment),
         required_services=tuple(required_services),
+        secret_environment=tuple(secret_environment),
     )
     policy = ExecutionPolicy.unisolated(
         selected_asset_ids=(asset_id,),
@@ -326,6 +328,272 @@ def test_secret_argv_never_appears_in_json_or_markdown(monkeypatch):
     assert secret not in json_report
     assert secret not in markdown_report
     assert result.command[-1] == "[REDACTED]"
+
+
+def test_explicit_arbitrary_secret_is_redacted_but_nonsecret_environment_stays_visible(
+    monkeypatch,
+):
+    secret = "abc"
+    public_value = "ordinary-visible-value"
+    monkeypatch.setenv("OPAQUE_HANDLE", secret)
+    monkeypatch.setenv("DISPLAY_NAME", public_value)
+    command = [
+        sys.executable,
+        "-c",
+        (
+            "import os,sys; "
+            "print(os.environ['OPAQUE_HANDLE']); "
+            "print(os.environ['DISPLAY_NAME']); "
+            "print(os.environ['OPAQUE_HANDLE'], file=sys.stderr); "
+            "print(sys.argv[-1])"
+        ),
+        secret,
+    ]
+    probe, policy = _allowed_probe(
+        command,
+        required_environment=("OPAQUE_HANDLE", "DISPLAY_NAME"),
+        secret_environment=("OPAQUE_HANDLE",),
+    )
+
+    result = run_checked(
+        command,
+        timeout=1,
+        env_allowlist=("OPAQUE_HANDLE", "DISPLAY_NAME"),
+        policy=policy,
+        probe=probe,
+    )
+    check = CheckResult(
+        "harness:fixture",
+        "backend-availability",
+        "backend",
+        result.status,
+        Severity.INFO,
+        True,
+        result.message + "; output=" + result.stdout + result.stderr,
+        command=result.command,
+        execution_context=result.execution_context,
+    )
+    report = AuditReport(
+        [Asset("harness:fixture", "harness", "/tmp/fixture", "repository")],
+        [check],
+    )
+    serialized = (
+        json.dumps(result.to_dict(), sort_keys=True)
+        + render_json(report)
+        + render_markdown(report)
+    )
+
+    assert result.status is Status.PASS
+    assert secret not in result.command
+    assert secret not in result.stdout
+    assert secret not in result.stderr
+    assert secret not in serialized
+    assert "[REDACTED]" in serialized
+    assert public_value in result.stdout
+    assert public_value in serialized
+
+
+@pytest.mark.parametrize(
+    "name",
+    ("GITHUB_PAT", "DATABASE_URL", "HTTP_COOKIE", "SESSION_ID"),
+)
+def test_legacy_sensitive_environment_names_remain_redacted(name, monkeypatch):
+    secret = f"legacy-value-for-{name.lower()}"
+    monkeypatch.setenv(name, secret)
+    command = [
+        sys.executable,
+        "-c",
+        "import os,sys; print(os.environ[sys.argv[1]])",
+        name,
+    ]
+    probe, policy = _allowed_probe(
+        command,
+        required_environment=(name,),
+    )
+
+    result = run_checked(
+        command,
+        timeout=1,
+        env_allowlist=(name,),
+        policy=policy,
+        probe=probe,
+    )
+
+    assert result.status is Status.PASS
+    assert result.stdout == "[REDACTED]\n"
+    assert secret not in json.dumps(result.to_dict(), sort_keys=True)
+
+
+def test_long_explicit_secret_crossing_capture_boundary_is_fully_redacted(
+    monkeypatch,
+):
+    secret = "opaque-prefix-" + ("s" * (9 * 1024))
+    monkeypatch.setenv("OPAQUE_HANDLE", secret)
+    command = [
+        sys.executable,
+        "-c",
+        "import os,sys; sys.stdout.write(os.environ['OPAQUE_HANDLE'])",
+    ]
+    probe, policy = _allowed_probe(
+        command,
+        required_environment=("OPAQUE_HANDLE",),
+        secret_environment=("OPAQUE_HANDLE",),
+    )
+
+    result = run_checked(
+        command,
+        timeout=1,
+        env_allowlist=("OPAQUE_HANDLE",),
+        policy=policy,
+        probe=probe,
+    )
+
+    assert result.status is Status.PASS
+    assert "opaque-prefix-" not in result.stdout
+    assert "s" * 32 not in result.stdout
+    assert result.stdout.endswith("[truncated]")
+
+
+def test_declared_secret_is_redacted_from_process_start_exception(
+    monkeypatch,
+):
+    secret = "opaque-exception-value"
+    monkeypatch.setenv("OPAQUE_HANDLE", secret)
+    command = [sys.executable, "-c", "print('unused')"]
+    probe, policy = _allowed_probe(
+        command,
+        required_environment=("OPAQUE_HANDLE",),
+        secret_environment=("OPAQUE_HANDLE",),
+    )
+
+    def fail_to_start(*_args, **_kwargs):
+        raise OSError(f"start failed with {secret}")
+
+    monkeypatch.setattr("auditlib.execution.subprocess.Popen", fail_to_start)
+
+    result = run_checked(
+        command,
+        timeout=1,
+        env_allowlist=("OPAQUE_HANDLE",),
+        policy=policy,
+        probe=probe,
+    )
+
+    assert result.status is Status.BLOCKED
+    assert secret not in result.stderr
+    assert "[REDACTED]" in result.stderr
+
+
+def test_secret_environment_is_part_of_exact_probe_authorization(monkeypatch):
+    secret = "exact-authorization-secret"
+    monkeypatch.setenv("OPAQUE_HANDLE", secret)
+    command = (sys.executable, "-c", "print('must-not-run')", secret)
+    allowed_probe = ProbeSpec(
+        asset_id="harness:fixture",
+        probe_id="fixture-probe",
+        argv=command,
+        read_only=True,
+        required_executables=(sys.executable,),
+        required_environment=("OPAQUE_HANDLE",),
+        secret_environment=("OPAQUE_HANDLE",),
+    )
+    requested_probe = ProbeSpec(
+        asset_id="harness:fixture",
+        probe_id="fixture-probe",
+        argv=command,
+        read_only=True,
+        required_executables=(sys.executable,),
+        required_environment=("OPAQUE_HANDLE",),
+    )
+    policy = ExecutionPolicy.unisolated(
+        selected_asset_ids=("harness:fixture",),
+        allowed_probes=(allowed_probe,),
+    )
+
+    result = run_checked(
+        command,
+        timeout=1,
+        env_allowlist=("OPAQUE_HANDLE",),
+        policy=policy,
+        probe=requested_probe,
+    )
+
+    assert result.status is Status.BLOCKED
+    assert result.started is False
+    assert "not explicitly allowed" in result.message
+    assert secret not in result.command
+    assert secret not in json.dumps(result.to_dict(), sort_keys=True)
+
+
+def test_sensitive_environment_not_declared_by_probe_fails_closed(monkeypatch):
+    secret = "undeclared-github-pat"
+    monkeypatch.setenv("GITHUB_PAT", secret)
+    command = (sys.executable, "-c", "print('must-not-run')")
+    probe, policy = _allowed_probe(command)
+
+    result = run_checked(
+        command,
+        timeout=1,
+        env_allowlist=("GITHUB_PAT",),
+        policy=policy,
+        probe=probe,
+    )
+
+    assert result.status is Status.BLOCKED
+    assert result.started is False
+    assert "sensitive environment is not declared" in result.message
+    assert secret not in json.dumps(result.to_dict(), sort_keys=True)
+
+
+def test_backend_classification_redacts_declared_secret_from_blocker_message():
+    secret = "opaque-probe-id-value"
+    probe = ProbeSpec(
+        asset_id="harness:fixture",
+        probe_id=secret,
+        argv=(sys.executable, "-c", "print('must-not-run')"),
+        read_only=True,
+        required_executables=(sys.executable,),
+        required_environment=("OPAQUE_HANDLE",),
+        secret_environment=("OPAQUE_HANDLE",),
+    )
+    policy = ExecutionPolicy.unisolated(
+        selected_asset_ids=("harness:fixture",),
+        allowed_probes=(),
+    )
+
+    classification = classify_backend(
+        probe=probe,
+        policy=policy,
+        env_allowlist={"OPAQUE_HANDLE": secret},
+    )
+
+    assert classification.status is Status.BLOCKED
+    assert secret not in classification.message
+    assert "[REDACTED]" in classification.message
+
+
+@pytest.mark.parametrize("secret_name", ("", "HAS SPACE", 42))
+def test_probe_rejects_malformed_secret_environment_names(secret_name):
+    with pytest.raises(ValueError, match="secret_environment"):
+        ProbeSpec(
+            asset_id="harness:fixture",
+            probe_id="fixture-probe",
+            argv=(sys.executable, "-c", "print('unused')"),
+            read_only=True,
+            required_environment=(secret_name,),
+            secret_environment=(secret_name,),
+        )
+
+
+def test_probe_requires_explicit_secret_to_be_required_environment():
+    with pytest.raises(ValueError, match="required_environment"):
+        ProbeSpec(
+            asset_id="harness:fixture",
+            probe_id="fixture-probe",
+            argv=(sys.executable, "-c", "print('unused')"),
+            read_only=True,
+            secret_environment=("OPAQUE_HANDLE",),
+        )
 
 
 def test_unsafe_action_command_is_refused(tmp_path):
@@ -1103,6 +1371,126 @@ def test_backend_early_block_redacts_probe_secret_from_both_reports(
     assert secret not in markdown_report
     assert "[REDACTED]" in json_report
     assert "[REDACTED]" in markdown_report
+
+
+def test_backend_early_block_redacts_explicit_arbitrary_secret_from_reports(
+    tmp_path, monkeypatch
+):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    harness = _harness(repo_root)
+    source = harness / "cli_anything" / "demo" / "demo_cli.py"
+    source.write_text(
+        source.read_text(encoding="utf-8")
+        + "\n@cli.command('publish')\ndef release():\n    return None\n",
+        encoding="utf-8",
+    )
+    codex_home.mkdir()
+    secret = "arbitrary-early-block-value"
+    monkeypatch.setenv("OPAQUE_HANDLE", secret)
+    command = [sys.executable, "-c", "print('never')", "--opaque", secret]
+    policy_path = _policy_file(
+        tmp_path,
+        {
+            "harness:demo": {
+                "probe_id": "fixture-status",
+                "argv": command,
+                "read_only": True,
+                "required_executables": [sys.executable],
+                "required_environment": ["OPAQUE_HANDLE"],
+                "secret_environment": ["OPAQUE_HANDLE"],
+            }
+        },
+    )
+    monkeypatch.setattr(audit_assets, "POLICY_PATH", policy_path)
+    json_out = tmp_path / "audit.json"
+    markdown_out = tmp_path / "audit.md"
+    args = _cli_args(repo_root, codex_home, "backend", json_out, markdown_out)
+    args.extend(
+        ["--select", "harness:demo", "--allow-unisolated-execution"]
+    )
+
+    audit_main(args)
+
+    json_report = json_out.read_text(encoding="utf-8")
+    markdown_report = markdown_out.read_text(encoding="utf-8")
+    assert secret not in json_report
+    assert secret not in markdown_report
+    assert "[REDACTED]" in json_report
+    assert "[REDACTED]" in markdown_report
+
+
+@pytest.mark.parametrize(
+    ("probe_changes", "error_fragment"),
+    (
+        (
+            {
+                "required_environment": ["OPAQUE_HANDLE"],
+                "secret_environment": "OPAQUE_HANDLE",
+            },
+            "invalid secret_environment",
+        ),
+        (
+            {
+                "required_environment": [],
+                "secret_environment": ["OPAQUE_HANDLE"],
+            },
+            "required_environment",
+        ),
+        (
+            {
+                "required_environment": ["OPAQUE_HANDLE"],
+                "secret_environmnt": ["OPAQUE_HANDLE"],
+            },
+            "unsupported fields",
+        ),
+    ),
+)
+def test_malformed_or_misspelled_secret_policy_fails_closed(
+    tmp_path, monkeypatch, probe_changes, error_fragment
+):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    _harness(repo_root)
+    codex_home.mkdir()
+    monkeypatch.setenv("OPAQUE_HANDLE", "must-never-reach-probe")
+    marker = tmp_path / "malformed-secret-policy-ran"
+    command = [
+        sys.executable,
+        "-c",
+        "from pathlib import Path; import sys; Path(sys.argv[1]).touch()",
+        str(marker),
+    ]
+    raw_probe = {
+        "probe_id": "fixture-status",
+        "argv": command,
+        "read_only": True,
+        "required_executables": [sys.executable],
+    }
+    raw_probe.update(probe_changes)
+    policy_path = _policy_file(tmp_path, {"harness:demo": raw_probe})
+    monkeypatch.setattr(audit_assets, "POLICY_PATH", policy_path)
+    json_out = tmp_path / "audit.json"
+    args = _cli_args(
+        repo_root,
+        codex_home,
+        "backend",
+        json_out,
+        tmp_path / "audit.md",
+    )
+    args.extend(
+        ["--select", "harness:demo", "--allow-unisolated-execution"]
+    )
+
+    audit_main(args)
+
+    checks = json.loads(json_out.read_text(encoding="utf-8"))["checks"]
+    backend = next(
+        check for check in checks if check["check_id"] == "backend-availability"
+    )
+    assert backend["status"] == "BLOCKED"
+    assert error_fragment in backend["message"]
+    assert not marker.exists()
 
 
 def test_installed_cli_default_policy_blocks_setup_before_spawn(tmp_path):

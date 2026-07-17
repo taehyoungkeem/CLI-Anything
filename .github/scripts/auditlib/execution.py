@@ -28,11 +28,16 @@ TRUNCATION_MARKER = "[truncated]"
 BLOCKED_CONTEXT = "blocked/no-verified-sandbox"
 UNISOLATED_CONTEXT = "unisolated/user-trusted"
 
+_SENSITIVE_CORE = (
+    r"(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|key|password|"
+    r"passwd|secret|credential|pat|cookie|session|"
+    r"database[_-]?(?:url|uri)|db[_-]?(?:url|uri)|dsn|"
+    r"connection[_-]?string)"
+)
 _SENSITIVE_LABEL = (
     r"(?:[a-z0-9.-]+[_-])?"
-    r"(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|key|password|"
-    r"passwd|secret|credential)"
-    r"(?:[_-][a-z0-9.-]+)?"
+    + _SENSITIVE_CORE
+    + r"(?:[_-][a-z0-9.-]+)?"
 )
 _QUOTED_SECRET = re.compile(
     rf"(?i)(?P<prefix>[\"']{_SENSITIVE_LABEL}[\"']\s*:\s*)"
@@ -47,8 +52,9 @@ _FLAG_SECRET = re.compile(
     r"(?P<value>[^\s,;]+)"
 )
 _SENSITIVE_NAME = re.compile(
-    r"(?i)(?:^|[_-])(?:token|key|password|passwd|secret|credential)(?:$|[_-])"
+    rf"(?i)(?:^|[_-]){_SENSITIVE_CORE}(?:$|[_-])"
 )
+_ENVIRONMENT_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _UNSAFE_ACTION = re.compile(
     rf"(?i)(?<![a-z0-9])({'|'.join(sorted(UNSAFE_ACTIONS))})(?![a-z0-9])"
 )
@@ -56,7 +62,12 @@ _UNSAFE_ACTION = re.compile(
 
 @dataclass(frozen=True)
 class ProbeSpec:
-    """One exact audit-owned read-only command and its prerequisites."""
+    """One exact audit-owned read-only command and its prerequisites.
+
+    Environment names are matched case-sensitively.  Every explicit secret is
+    also a required environment value; omitting ``secret_environment`` keeps
+    the legacy sensitive-name fallback for existing probe specifications.
+    """
 
     asset_id: str
     probe_id: str
@@ -66,8 +77,15 @@ class ProbeSpec:
     required_environment: tuple[str, ...] = ()
     required_applications: tuple[str, ...] = ()
     required_services: tuple[str, ...] = ()
+    secret_environment: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        secret_environment = _normalise_environment_names(
+            "secret_environment", self.secret_environment
+        )
+        required_environment = _normalise_environment_names(
+            "required_environment", self.required_environment
+        )
         object.__setattr__(self, "argv", tuple(str(part) for part in self.argv))
         object.__setattr__(
             self,
@@ -77,7 +95,7 @@ class ProbeSpec:
         object.__setattr__(
             self,
             "required_environment",
-            tuple(str(item) for item in self.required_environment),
+            required_environment,
         )
         object.__setattr__(
             self,
@@ -89,8 +107,20 @@ class ProbeSpec:
             "required_services",
             tuple(str(item) for item in self.required_services),
         )
+        object.__setattr__(self, "secret_environment", secret_environment)
         if not self.asset_id or not self.probe_id or not self.argv:
             raise ValueError("probe requires asset_id, probe_id, and argv")
+        required_names = set(required_environment)
+        undeclared = tuple(
+            name
+            for name in secret_environment
+            if name not in required_names
+        )
+        if undeclared:
+            raise ValueError(
+                "secret_environment must also be present in required_environment: "
+                + ", ".join(undeclared)
+            )
 
 
 @dataclass(frozen=True)
@@ -235,22 +265,30 @@ def classify_backend(
         )
 
     environment = _allowlisted_environment(env_allowlist)
+    secret_values = secret_environment_values(
+        probe,
+        environment,
+        authorized_probes=policy.allowed_probes,
+    )
     reasons, missing_apps, missing_services, missing_credentials = (
         _probe_blockers(probe, policy, environment, require_read_only=True)
     )
     if reasons:
         return BackendClassification(
             status=Status.BLOCKED,
-            message="backend blocked; " + "; ".join(reasons),
+            message=_evidence(
+                "backend blocked; " + "; ".join(reasons), secret_values
+            ),
             missing_applications=missing_apps,
             missing_services=missing_services,
             missing_credentials=missing_credentials,
         )
     return BackendClassification(
         status=Status.PASS,
-        message=(
+        message=_evidence(
             "exact read-only probe is authorized by "
-            f"{policy.execution_context}"
+            f"{policy.execution_context}",
+            secret_values,
         ),
     )
 
@@ -268,10 +306,10 @@ def run_checked(
     command_parts = _normalise_command(command)
     execution_policy = policy or ExecutionPolicy()
     environment = _allowlisted_environment(env_allowlist)
-    secret_values = tuple(
-        value
-        for name, value in environment.items()
-        if value and _SENSITIVE_NAME.search(name)
+    secret_values = secret_environment_values(
+        probe,
+        environment,
+        authorized_probes=execution_policy.allowed_probes,
     )
     reported_command = redact_command(command_parts, secret_values)
     blocked_message = _authorization_failure(
@@ -285,7 +323,7 @@ def run_checked(
         return _result(
             command=reported_command,
             status=Status.BLOCKED,
-            message=blocked_message,
+            message=_evidence(blocked_message, secret_values),
             context=execution_policy.execution_context,
             started=False,
         )
@@ -373,7 +411,9 @@ def run_checked(
             context=execution_policy.execution_context,
             started=True,
             stdout=stdout,
-            stderr=_bounded_text(stderr + "\n" + str(wait_error)),
+            stderr=_bounded_text(
+                stderr + "\n" + _evidence(str(wait_error), secret_values)
+            ),
             duration=duration,
         )
 
@@ -483,6 +523,20 @@ def _probe_blockers(
     if missing_credentials:
         reasons.append("credentials: " + ", ".join(missing_credentials))
 
+    undeclared_sensitive_environment = tuple(
+        sorted(
+            name
+            for name in environment
+            if is_sensitive_environment_name(name)
+            and name not in probe.required_environment
+        )
+    )
+    if undeclared_sensitive_environment:
+        reasons.append(
+            "sensitive environment is not declared by probe: "
+            + ", ".join(undeclared_sensitive_environment)
+        )
+
     applications = dict(policy.available_applications)
     missing_applications = tuple(
         sorted(
@@ -514,6 +568,24 @@ def _normalise_command(
     return parts
 
 
+def _normalise_environment_names(
+    field: str,
+    values: Iterable[object],
+) -> tuple[str, ...]:
+    if isinstance(values, (str, bytes)):
+        raise ValueError(f"{field} must be a sequence of environment names")
+    try:
+        items = tuple(values)
+    except TypeError as error:
+        raise ValueError(
+            f"{field} must be a sequence of environment names"
+        ) from error
+    for item in items:
+        if not isinstance(item, str) or _ENVIRONMENT_NAME.fullmatch(item) is None:
+            raise ValueError(f"{field} contains an invalid environment name")
+    return tuple(dict.fromkeys(items))
+
+
 def _allowlisted_environment(
     env_allowlist: Iterable[str] | Mapping[str, str],
 ) -> dict[str, str]:
@@ -528,6 +600,47 @@ def _allowlisted_environment(
         for name in sorted(set(env_allowlist))
         if name in os.environ
     }
+
+
+def is_sensitive_environment_name(name: str) -> bool:
+    """Return whether a legacy environment name should be secret by default."""
+    return _SENSITIVE_NAME.search(name) is not None
+
+
+def secret_environment_values(
+    probe: ProbeSpec | None,
+    environment: Mapping[str, str],
+    *,
+    authorized_probes: Iterable[ProbeSpec] = (),
+) -> tuple[str, ...]:
+    """Return values that must never appear in execution evidence.
+
+    Explicit declarations support arbitrary environment names.  The name-based
+    fallback covers legacy ProbeSpecs and also protects accidentally allowlisted
+    conventional credential variables before authorization fails closed.
+    """
+    names = [name for name in environment if is_sensitive_environment_name(name)]
+    probes = tuple(
+        dict.fromkeys(
+            candidate
+            for candidate in (probe, *tuple(authorized_probes))
+            if candidate is not None
+        )
+    )
+    for candidate in probes:
+        names.extend(candidate.secret_environment)
+        names.extend(
+            name
+            for name in candidate.required_environment
+            if is_sensitive_environment_name(name)
+        )
+    return tuple(
+        dict.fromkeys(
+            environment[name]
+            for name in names
+            if environment.get(name)
+        )
+    )
 
 
 def _executable_available(executable: str, path: str) -> bool:

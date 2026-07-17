@@ -26,8 +26,10 @@ from auditlib.execution import (
     ExecutionPolicy,
     ExecutionResult,
     ProbeSpec,
+    is_sensitive_environment_name,
     redact_command,
     run_checked,
+    secret_environment_values,
 )
 from auditlib.models import (
     AuditReport,
@@ -58,9 +60,6 @@ SAFE_ENVIRONMENT_NAMES = (
 ENTRY_POINT_PATTERN = re.compile(
     r"^([A-Za-z0-9_.-]+)\s*=\s*[A-Za-z_][A-Za-z0-9_.]*:"
     r"[A-Za-z_][A-Za-z0-9_.]*$"
-)
-SENSITIVE_ENVIRONMENT_NAME = re.compile(
-    r"(?i)(?:^|[_-])(?:token|key|password|passwd|secret|credential)(?:$|[_-])"
 )
 ENVIRONMENT_LOOKUP_PATTERN = re.compile(
     r"(?:getenv\(\s*|environ\.get\(\s*|environ\[\s*)"
@@ -558,10 +557,13 @@ def _backend_checks(
         probe, probe_error = _declared_backend_probe(asset, policy)
         context = UNISOLATED_CONTEXT if allow_unisolated else BLOCKED_CONTEXT
         secret_values = (
-            tuple(
-                os.environ[name]
-                for name in probe.required_environment
-                if name in os.environ and SENSITIVE_ENVIRONMENT_NAME.search(name)
+            secret_environment_values(
+                probe,
+                {
+                    name: os.environ[name]
+                    for name in probe.required_environment
+                    if name in os.environ
+                },
             )
             if probe is not None
             else ()
@@ -608,7 +610,7 @@ def _backend_checks(
             inferred_credentials = sorted(
                 name
                 for name in set(ENVIRONMENT_LOOKUP_PATTERN.findall(source))
-                if SENSITIVE_ENVIRONMENT_NAME.search(name)
+                if is_sensitive_environment_name(name)
             )
             message = probe_error or (
                 "no explicit read-only probe (ProbeSpec) is available"
@@ -679,6 +681,26 @@ def _declared_backend_probe(
     if not isinstance(raw_probe, Mapping):
         return None, f"backend ProbeSpec for {asset.asset_id} must be an object"
 
+    allowed_fields = {
+        "probe_id",
+        "argv",
+        "read_only",
+        "required_executables",
+        "required_environment",
+        "required_applications",
+        "required_services",
+        "secret_environment",
+    }
+    unsupported_fields = sorted(
+        str(field) for field in raw_probe if field not in allowed_fields
+    )
+    if unsupported_fields:
+        return (
+            None,
+            f"backend ProbeSpec {asset.asset_id} has unsupported fields: "
+            + ", ".join(unsupported_fields),
+        )
+
     probe_id = raw_probe.get("probe_id")
     argv = _string_sequence(raw_probe.get("argv"))
     read_only = raw_probe.get("read_only")
@@ -695,21 +717,23 @@ def _declared_backend_probe(
         "required_environment",
         "required_applications",
         "required_services",
+        "secret_environment",
     ):
         value = _string_sequence(raw_probe.get(field, []))
         if value is None:
             return None, f"backend ProbeSpec {asset.asset_id} has invalid {field}"
         requirement_fields[field] = value
-    return (
-        ProbeSpec(
+    try:
+        probe = ProbeSpec(
             asset_id=asset.asset_id,
             probe_id=probe_id,
             argv=argv,
             read_only=read_only,
             **requirement_fields,
-        ),
-        None,
-    )
+        )
+    except ValueError as error:
+        return None, f"invalid backend ProbeSpec {asset.asset_id}: {error}"
+    return probe, None
 
 
 def _string_sequence(value: object) -> tuple[str, ...] | None:
