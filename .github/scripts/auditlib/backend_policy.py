@@ -19,7 +19,10 @@ from pathlib import Path
 from .execution import MAX_OUTPUT_BYTES, ProbeSpec
 
 
-AUDIT_CONTROLLER_CODE = "pass"
+AUDIT_CONTROLLER_CODE = (
+    "import shutil,sys;"
+    "raise SystemExit(shutil.which(sys.argv[1]) is None)"
+)
 MAX_BACKEND_TIMEOUT_SECONDS = 30.0
 
 _PROBE_FIELDS = frozenset(
@@ -128,7 +131,13 @@ class BackendProbeDefinition:
         return ProbeSpec(
             asset_id=self.asset_id,
             probe_id="backend-executable-available",
-            argv=(sys.executable, "-I", "-c", AUDIT_CONTROLLER_CODE),
+            argv=(
+                sys.executable,
+                "-I",
+                "-c",
+                AUDIT_CONTROLLER_CODE,
+                self.executable,
+            ),
             read_only=self.read_only,
             required_executables=(self.executable,),
         )

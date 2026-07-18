@@ -1,9 +1,19 @@
 import json
 import re
+import subprocess
+import sys
 
 import pytest
 
+import audit_assets
 from generate_audit_remediation import main as remediation_main
+from auditlib.backend_policy import (
+    AUDIT_CONTROLLER_CODE,
+    BackendProbeDefinition,
+    validate_backend_policy,
+)
+from auditlib.discovery import HarnessAsset
+from auditlib.execution import MAX_OUTPUT_BYTES
 from auditlib.models import (
     Asset,
     AuditReport,
@@ -335,6 +345,86 @@ def test_manifest_marks_isolated_temp_command_as_template_not_runnable():
     markdown = render_remediation_markdown(AuditReport(ASSETS, [isolated]))
     assert "Proof command template" in markdown
     assert "requires a recreated isolated audit environment" in markdown
+
+
+def test_backend_missing_executable_proof_checks_exact_dependency(
+    tmp_path, monkeypatch
+):
+    executable_name = "missing-remediation-proof-tool"
+    asset = HarnessAsset(
+        "harness:repo",
+        "harness",
+        "/repo/demo",
+        "repository",
+        package_name="demo",
+    )
+    policy = validate_backend_policy(
+        {
+            "backend_probes": {
+                asset.asset_id: {
+                    "probe_kind": "executable_available",
+                    "executable": executable_name,
+                    "read_only": True,
+                    "timeout_seconds": 2,
+                    "max_output_bytes": MAX_OUTPUT_BYTES,
+                    "redact_output": True,
+                }
+            }
+        },
+        (asset.asset_id,),
+    )
+    definition = policy.entry_for(asset.asset_id)
+    assert isinstance(definition, BackendProbeDefinition)
+    monkeypatch.setenv("PATH", str(tmp_path))
+
+    checks = audit_assets._backend_checks(
+        (asset,), policy, 2, allow_unisolated=True
+    )
+    finding = next(
+        check for check in checks if check.check_id == "backend-availability"
+    )
+    assert finding.status is Status.BLOCKED
+    assert finding.outcome is OutcomeCategory.MISSING_EXTERNAL_EXECUTABLE
+
+    manifest = build_remediation_manifest(AuditReport((asset,), checks))
+    proof = manifest["records"][0]["proof"]
+    assert proof["runnable"] is True
+    command = proof["command"]
+    assert command is not None
+
+    missing = subprocess.run(
+        command,
+        check=False,
+        env={"PATH": str(tmp_path)},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert missing.returncode != 0
+
+    marker = tmp_path / "target-was-invoked"
+    executable = tmp_path / executable_name
+    executable.write_text(
+        f"#!{sys.executable}\nfrom pathlib import Path\n"
+        f"Path({str(marker)!r}).touch()\n",
+        encoding="utf-8",
+    )
+    executable.chmod(0o755)
+    available = subprocess.run(
+        command,
+        check=False,
+        env={"PATH": str(tmp_path)},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert available.returncode == 0
+    assert command == [
+        sys.executable,
+        "-I",
+        "-c",
+        AUDIT_CONTROLLER_CODE,
+        executable_name,
+    ]
+    assert not marker.exists()
 
 
 def test_cli_rejects_same_output_destination(tmp_path, capsys):

@@ -259,7 +259,7 @@ def test_available_executable_passes_without_invoking_target(tmp_path):
     assert result.command[0] == sys.executable
     assert result.command[1:3] == ("-I", "-c")
     assert result.command[3] == AUDIT_CONTROLLER_CODE
-    assert AUDIT_CONTROLLER_CODE == "pass"
+    assert result.command[4] == executable.name
     assert not marker.exists()
 
 
@@ -279,6 +279,7 @@ def test_missing_executable_is_structured_blocked(tmp_path):
 
     assert result.status is Status.BLOCKED
     assert result.started is False
+    assert result.command[-1] == "missing-demo-tool"
     assert "executables not available: missing-demo-tool" in result.message
 
 
@@ -405,6 +406,7 @@ def test_repository_probe_argv_has_no_network_credentials_or_target_imports():
             "-I",
             "-c",
             AUDIT_CONTROLLER_CODE,
+            definition.executable,
         )
         assert probe.required_environment == ()
         assert probe.required_applications == ()
@@ -414,7 +416,10 @@ def test_repository_probe_argv_has_no_network_credentials_or_target_imports():
         assert "urllib" not in command_text
         assert "requests" not in command_text
         assert "cli_anything" not in command_text
-        assert asset_id.removeprefix("harness:").lower() not in command_text
+        assert (
+            asset_id.removeprefix("harness:").lower()
+            not in AUDIT_CONTROLLER_CODE.lower()
+        )
 
 
 def test_backend_tier_runs_validated_policy_probe_with_tier_three(
@@ -451,6 +456,7 @@ def test_backend_tier_runs_validated_policy_probe_with_tier_three(
         "-I",
         "-c",
         AUDIT_CONTROLLER_CODE,
+        executable.name,
     )
     assert checks[1].execution_context == "unisolated/user-trusted"
     assert not marker.exists()
