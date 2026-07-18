@@ -156,6 +156,136 @@ def _wheelhouse_and_lock(tmp_path: Path) -> tuple[Path, Path]:
     return wheelhouse, lock
 
 
+def _preinstall_setuptools_fixture(
+    python: Path,
+    wheel: Path,
+    *,
+    tracked_marker: bool = False,
+    untracked_marker: bool = False,
+) -> None:
+    fixture_environment = audit_assets._execution_environment(
+        {
+            "PIP_CONFIG_FILE": os.devnull,
+            "PIP_NO_INDEX": "1",
+            "PYTHONNOUSERSITE": "1",
+        }
+    )
+    installed = subprocess.run(
+        [
+            str(python),
+            "-m",
+            "pip",
+            "install",
+            "--disable-pip-version-check",
+            "--no-input",
+            "--no-index",
+            "--no-deps",
+            str(wheel),
+        ],
+        check=False,
+        capture_output=True,
+        env=fixture_environment,
+        text=True,
+    )
+    assert installed.returncode == 0, installed.stderr
+    mutations: list[str] = []
+    if tracked_marker:
+        mutations.append(
+            "p.write_text(p.read_text() + "
+            "'\\nAUDIT_PREEXISTING_MARKER = True\\n')"
+        )
+    if untracked_marker:
+        mutations.append(
+            "(p.parent / '_audit_marker.py').write_text('UNTRACKED = True\\n')"
+        )
+    if not mutations:
+        return
+    tampered = subprocess.run(
+        [
+            str(python),
+            "-c",
+            (
+                "from pathlib import Path; import setuptools; "
+                "p=Path(setuptools.__file__); "
+                + "; ".join(mutations)
+            ),
+        ],
+        check=False,
+        capture_output=True,
+        env=fixture_environment,
+        text=True,
+    )
+    assert tampered.returncode == 0, tampered.stderr
+
+
+def _test_site_packages(environment_root: Path) -> Path:
+    if os.name == "nt":
+        return environment_root / "Lib" / "site-packages"
+    version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    return environment_root / "lib" / version / "site-packages"
+
+
+def _audit_after_backend_mutation(
+    tmp_path: Path,
+    monkeypatch,
+    mutation,
+) -> tuple[dict[str, dict[str, object]], Path]:
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    harness = _minimal_harness(repo_root)
+    setup_marker = tmp_path / "target-setup-ran"
+    setup_path = harness / "setup.py"
+    setup_path.write_text(
+        "from pathlib import Path\n"
+        f"Path({str(setup_marker)!r}).touch()\n"
+        + setup_path.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    codex_home.mkdir()
+    wheelhouse, lock = _wheelhouse_and_lock(tmp_path)
+    monkeypatch.setattr(audit_assets, "BUILD_BACKEND_LOCK_PATH", lock)
+    original_probe = audit_assets._run_declared_probe
+
+    def mutate_after_backend(
+        asset,
+        probe_id,
+        command,
+        timeout,
+        environment,
+        **kwargs,
+    ):
+        result = original_probe(
+            asset,
+            probe_id,
+            command,
+            timeout,
+            environment,
+            **kwargs,
+        )
+        if probe_id == "installed-build-backend" and result.status is Status.PASS:
+            environment_root = Path(command[0]).parent.parent
+            mutation(environment_root, _test_site_packages(environment_root))
+        return result
+
+    monkeypatch.setattr(
+        audit_assets,
+        "_run_declared_probe",
+        mutate_after_backend,
+    )
+    json_out = tmp_path / "audit.json"
+    args = _cli_args(repo_root, codex_home, json_out, tmp_path / "audit.md")
+    args.extend(["--build-backend-wheelhouse", str(wheelhouse)])
+
+    audit_main(args)
+
+    installed = {
+        check["check_id"]: check
+        for check in json.loads(json_out.read_text(encoding="utf-8"))["checks"]
+        if check["profile"] == "installed"
+    }
+    return installed, setup_marker
+
+
 def test_installed_tier_fails_closed_once_when_wheelhouse_is_missing(
     tmp_path, monkeypatch
 ):
@@ -312,48 +442,11 @@ def test_build_backend_force_reinstalls_locked_wheel_over_same_version(
         if probe_id == "installed-environment" and result.status is Status.PASS:
             environment_root = Path(command[-1])
             python = audit_assets._environment_executable(environment_root, "python")
-            fixture_environment = audit_assets._execution_environment(
-                {
-                    "PIP_CONFIG_FILE": os.devnull,
-                    "PIP_NO_INDEX": "1",
-                    "PYTHONNOUSERSITE": "1",
-                }
+            _preinstall_setuptools_fixture(
+                python,
+                wheel,
+                tracked_marker=True,
             )
-            installed = subprocess.run(
-                [
-                    str(python),
-                    "-m",
-                    "pip",
-                    "install",
-                    "--disable-pip-version-check",
-                    "--no-input",
-                    "--no-index",
-                    "--no-deps",
-                    str(wheel),
-                ],
-                check=False,
-                capture_output=True,
-                env=fixture_environment,
-                text=True,
-            )
-            assert installed.returncode == 0, installed.stderr
-            tampered = subprocess.run(
-                [
-                    str(python),
-                    "-c",
-                    (
-                        "from pathlib import Path; import setuptools; "
-                        "p=Path(setuptools.__file__); "
-                        "p.write_text(p.read_text() + "
-                        "'\\nAUDIT_PREEXISTING_MARKER = True\\n')"
-                    ),
-                ],
-                check=False,
-                capture_output=True,
-                env=fixture_environment,
-                text=True,
-            )
-            assert tampered.returncode == 0, tampered.stderr
         if probe_id == "installed-build-backend" and result.status is Status.PASS:
             inspected = subprocess.run(
                 [
@@ -391,6 +484,306 @@ def test_build_backend_force_reinstalls_locked_wheel_over_same_version(
     assert observation["marker_removed"] is True
     assert "--require-hashes" in observation["command"]
     assert "--no-index" in observation["command"]
+
+
+def test_untracked_setuptools_file_fails_closed_before_target_setup(
+    tmp_path, monkeypatch
+):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    harness = _minimal_harness(repo_root)
+    setup_marker = tmp_path / "target-setup-ran"
+    setup_path = harness / "setup.py"
+    setup_path.write_text(
+        "from pathlib import Path\n"
+        f"Path({str(setup_marker)!r}).touch()\n"
+        + setup_path.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    codex_home.mkdir()
+    wheelhouse, lock = _wheelhouse_and_lock(tmp_path)
+    wheel = wheelhouse / f"setuptools-{SETUPTOOLS_VERSION}-py3-none-any.whl"
+    monkeypatch.setattr(audit_assets, "BUILD_BACKEND_LOCK_PATH", lock)
+    original_probe = audit_assets._run_declared_probe
+
+    def install_untracked_marker(
+        asset,
+        probe_id,
+        command,
+        timeout,
+        environment,
+        **kwargs,
+    ):
+        result = original_probe(
+            asset,
+            probe_id,
+            command,
+            timeout,
+            environment,
+            **kwargs,
+        )
+        if probe_id == "installed-environment" and result.status is Status.PASS:
+            environment_root = Path(command[-1])
+            python = audit_assets._environment_executable(environment_root, "python")
+            _preinstall_setuptools_fixture(
+                python,
+                wheel,
+                untracked_marker=True,
+            )
+        return result
+
+    monkeypatch.setattr(
+        audit_assets,
+        "_run_declared_probe",
+        install_untracked_marker,
+    )
+    json_out = tmp_path / "audit.json"
+    args = _cli_args(repo_root, codex_home, json_out, tmp_path / "audit.md")
+    args.extend(["--build-backend-wheelhouse", str(wheelhouse)])
+
+    audit_main(args)
+
+    installed = {
+        check["check_id"]: check
+        for check in json.loads(json_out.read_text(encoding="utf-8"))["checks"]
+        if check["profile"] == "installed"
+    }
+    backend = installed["installed-build-backend"]
+    assert backend["status"] == "FAIL"
+    assert backend["outcome"] == "missing-build-backend"
+    assert "_audit_marker.py" in backend["message"]
+    assert installed["editable-install"]["status"] == "BLOCKED"
+    assert installed["installed-console-command"]["status"] == "BLOCKED"
+    assert not setup_marker.exists()
+
+
+def test_mutated_setuptools_metadata_fails_closed_before_target_setup(
+    tmp_path, monkeypatch
+):
+    def mutate_metadata(_environment_root: Path, site_packages: Path) -> None:
+        metadata = (
+            site_packages
+            / f"setuptools-{SETUPTOOLS_VERSION}.dist-info"
+            / "METADATA"
+        )
+        metadata.write_text(
+            metadata.read_text(encoding="utf-8") + "\nAudit-Marker: changed\n",
+            encoding="utf-8",
+        )
+
+    installed, setup_marker = _audit_after_backend_mutation(
+        tmp_path,
+        monkeypatch,
+        mutate_metadata,
+    )
+
+    backend = installed["installed-build-backend"]
+    assert backend["status"] == "FAIL"
+    assert "METADATA" in backend["message"]
+    assert installed["editable-install"]["status"] == "BLOCKED"
+    assert not setup_marker.exists()
+
+
+def test_python_marker_in_backend_pycache_fails_closed_before_target_setup(
+    tmp_path, monkeypatch
+):
+    def add_python_marker(_environment_root: Path, site_packages: Path) -> None:
+        cache = site_packages / "setuptools" / "__pycache__"
+        cache.mkdir(exist_ok=True)
+        (cache / "_audit_marker.py").write_text(
+            "UNTRACKED = True\n",
+            encoding="utf-8",
+        )
+
+    installed, setup_marker = _audit_after_backend_mutation(
+        tmp_path,
+        monkeypatch,
+        add_python_marker,
+    )
+
+    backend = installed["installed-build-backend"]
+    assert backend["status"] == "FAIL"
+    assert "_audit_marker.py" in backend["message"]
+    assert installed["editable-install"]["status"] == "BLOCKED"
+    assert not setup_marker.exists()
+
+
+def test_untracked_backend_bytecode_fails_closed_before_target_setup(
+    tmp_path, monkeypatch
+):
+    def add_untracked_bytecode(
+        _environment_root: Path,
+        site_packages: Path,
+    ) -> None:
+        cache = site_packages / "setuptools" / "__pycache__"
+        cache.mkdir(exist_ok=True)
+        (cache / "untracked.cpython-312.pyc").write_bytes(b"not trusted bytecode")
+
+    installed, setup_marker = _audit_after_backend_mutation(
+        tmp_path,
+        monkeypatch,
+        add_untracked_bytecode,
+    )
+
+    backend = installed["installed-build-backend"]
+    assert backend["status"] == "FAIL"
+    assert "bytecode" in backend["message"]
+    assert installed["editable-install"]["status"] == "BLOCKED"
+    assert not setup_marker.exists()
+
+
+def test_legacy_setuptools_python_file_fails_closed_before_target_setup(
+    tmp_path, monkeypatch
+):
+    def add_legacy_package(_environment_root: Path, site_packages: Path) -> None:
+        legacy = site_packages / "pkg_resources"
+        legacy.mkdir()
+        (legacy / "_audit_marker.py").write_text(
+            "UNTRACKED = True\n",
+            encoding="utf-8",
+        )
+
+    installed, setup_marker = _audit_after_backend_mutation(
+        tmp_path,
+        monkeypatch,
+        add_legacy_package,
+    )
+
+    backend = installed["installed-build-backend"]
+    assert backend["status"] == "FAIL"
+    assert "pkg_resources/_audit_marker.py" in backend["message"]
+    assert installed["editable-install"]["status"] == "BLOCKED"
+    assert not setup_marker.exists()
+
+
+def test_symlink_in_backend_pycache_fails_closed_without_touching_outside(
+    tmp_path, monkeypatch
+):
+    outside = tmp_path / "outside.py"
+    outside.write_text("DO_NOT_TOUCH = True\n", encoding="utf-8")
+    original = outside.read_bytes()
+
+    def add_symlink(_environment_root: Path, site_packages: Path) -> None:
+        cache = site_packages / "setuptools" / "__pycache__"
+        cache.mkdir(exist_ok=True)
+        (cache / "escape.pyc").symlink_to(outside)
+
+    installed, setup_marker = _audit_after_backend_mutation(
+        tmp_path,
+        monkeypatch,
+        add_symlink,
+    )
+
+    backend = installed["installed-build-backend"]
+    assert backend["status"] == "FAIL"
+    assert "symbolic link" in backend["message"]
+    assert installed["editable-install"]["status"] == "BLOCKED"
+    assert not setup_marker.exists()
+    assert outside.read_bytes() == original
+
+
+def test_symlinked_venv_path_is_rejected_before_target_setup(
+    tmp_path, monkeypatch
+):
+    def replace_venv_with_symlink(
+        environment_root: Path,
+        _site_packages: Path,
+    ) -> None:
+        actual_environment = environment_root.with_name(
+            environment_root.name + "-actual"
+        )
+        environment_root.rename(actual_environment)
+        environment_root.symlink_to(actual_environment.name, target_is_directory=True)
+
+    installed, setup_marker = _audit_after_backend_mutation(
+        tmp_path,
+        monkeypatch,
+        replace_venv_with_symlink,
+    )
+
+    backend = installed["installed-build-backend"]
+    assert backend["status"] == "FAIL"
+    assert "symbolic link" in backend["message"]
+    assert installed["editable-install"]["status"] == "BLOCKED"
+    assert not setup_marker.exists()
+
+
+def test_preexisting_backend_symlink_is_rejected_before_pip_touches_outside(
+    tmp_path, monkeypatch
+):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    harness = _minimal_harness(repo_root)
+    setup_marker = tmp_path / "target-setup-ran"
+    setup_path = harness / "setup.py"
+    setup_path.write_text(
+        "from pathlib import Path\n"
+        f"Path({str(setup_marker)!r}).touch()\n"
+        + setup_path.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    codex_home.mkdir()
+    wheelhouse, lock = _wheelhouse_and_lock(tmp_path)
+    wheel = wheelhouse / f"setuptools-{SETUPTOOLS_VERSION}-py3-none-any.whl"
+    monkeypatch.setattr(audit_assets, "BUILD_BACKEND_LOCK_PATH", lock)
+    original_probe = audit_assets._run_declared_probe
+    outside_package = tmp_path / "outside-setuptools"
+    original_init: bytes | None = None
+    backend_spawned = False
+
+    def plant_preexisting_symlink(
+        asset,
+        probe_id,
+        command,
+        timeout,
+        environment,
+        **kwargs,
+    ):
+        nonlocal backend_spawned, original_init
+        if probe_id == "installed-build-backend":
+            backend_spawned = True
+        result = original_probe(
+            asset,
+            probe_id,
+            command,
+            timeout,
+            environment,
+            **kwargs,
+        )
+        if probe_id == "installed-environment" and result.status is Status.PASS:
+            environment_root = Path(command[-1])
+            python = audit_assets._environment_executable(environment_root, "python")
+            _preinstall_setuptools_fixture(python, wheel)
+            package = _test_site_packages(environment_root) / "setuptools"
+            package.rename(outside_package)
+            original_init = (outside_package / "__init__.py").read_bytes()
+            package.symlink_to(outside_package, target_is_directory=True)
+        return result
+
+    monkeypatch.setattr(
+        audit_assets,
+        "_run_declared_probe",
+        plant_preexisting_symlink,
+    )
+    json_out = tmp_path / "audit.json"
+    args = _cli_args(repo_root, codex_home, json_out, tmp_path / "audit.md")
+    args.extend(["--build-backend-wheelhouse", str(wheelhouse)])
+
+    audit_main(args)
+
+    installed = {
+        check["check_id"]: check
+        for check in json.loads(json_out.read_text(encoding="utf-8"))["checks"]
+        if check["profile"] == "installed"
+    }
+    backend = installed["installed-build-backend"]
+    assert backend["status"] == "FAIL"
+    assert "symbolic link" in backend["message"]
+    assert installed["editable-install"]["status"] == "BLOCKED"
+    assert backend_spawned is False
+    assert not setup_marker.exists()
+    assert original_init is not None
+    assert (outside_package / "__init__.py").read_bytes() == original_init
 
 
 def test_build_backend_hash_replacement_after_preflight_fails_closed(
@@ -521,6 +914,25 @@ def test_installed_tier_classifies_unsafe_setup_without_installing_it(
         ),
         (
             ExecutionResult(
+                ("demo",),
+                Status.FAIL,
+                1,
+                0.1,
+                "",
+                (
+                    "See subprocess.py documentation for details\n"
+                    "FileNotFoundError: [Errno 2] No such file or directory: "
+                    "'LICENSE'"
+                ),
+                "command exited with code 1",
+                "unisolated/user-trusted",
+                True,
+            ),
+            "installed-console-command",
+            OutcomeCategory.EXECUTION_FAILURE,
+        ),
+        (
+            ExecutionResult(
                 ("python", "-m", "pip"),
                 Status.FAIL,
                 1,
@@ -542,6 +954,82 @@ def test_installed_tier_classifies_unsafe_setup_without_installing_it(
                 0.1,
                 "",
                 "ffmpeg executable not found",
+                "command exited with code 1",
+                "unisolated/user-trusted",
+                True,
+            ),
+            "installed-console-command",
+            OutcomeCategory.MISSING_EXTERNAL_EXECUTABLE,
+        ),
+        (
+            ExecutionResult(
+                ("demo",),
+                Status.FAIL,
+                1,
+                0.1,
+                "",
+                "FileNotFoundError: [Errno 2] No such file or directory: 'LICENSE'",
+                "command exited with code 1",
+                "unisolated/user-trusted",
+                True,
+            ),
+            "installed-console-command",
+            OutcomeCategory.EXECUTION_FAILURE,
+        ),
+        (
+            ExecutionResult(
+                ("demo",),
+                Status.FAIL,
+                1,
+                0.1,
+                "",
+                (
+                    "FileNotFoundError: [Errno 2] No such file or directory: "
+                    "'python3.12'"
+                ),
+                "command exited with code 1",
+                "unisolated/user-trusted",
+                True,
+            ),
+            "installed-console-command",
+            OutcomeCategory.EXECUTION_FAILURE,
+        ),
+        (
+            ExecutionResult(
+                ("demo",),
+                Status.FAIL,
+                1,
+                0.1,
+                "",
+                (
+                    "Traceback (most recent call last):\n"
+                    "  File '/usr/lib/python3.12/subprocess.py', line 1955, "
+                    "in _execute_child\n"
+                    "FileNotFoundError: [Errno 2] No such file or directory: "
+                    "'ffmpeg'"
+                ),
+                "command exited with code 1",
+                "unisolated/user-trusted",
+                True,
+            ),
+            "installed-console-command",
+            OutcomeCategory.MISSING_EXTERNAL_EXECUTABLE,
+        ),
+        (
+            ExecutionResult(
+                ("demo",),
+                Status.FAIL,
+                1,
+                0.1,
+                "",
+                (
+                    "Traceback (most recent call last):\n"
+                    "  File '/usr/lib/python3.12/subprocess.py', line 1844, "
+                    "in _execute_child\n"
+                    "  self.pid = os.posix_spawn(executable, args, env)\n"
+                    "FileNotFoundError: [Errno 2] No such file or directory: "
+                    "'python3.12'"
+                ),
                 "command exited with code 1",
                 "unisolated/user-trusted",
                 True,
@@ -577,7 +1065,7 @@ def test_installed_tier_classifies_unsafe_setup_without_installing_it(
                 True,
             ),
             "installed-console-command",
-            OutcomeCategory.MISSING_EXTERNAL_EXECUTABLE,
+            OutcomeCategory.EXECUTION_FAILURE,
         ),
         (
             ExecutionResult(

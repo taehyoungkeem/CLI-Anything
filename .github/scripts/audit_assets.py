@@ -17,6 +17,8 @@ from auditlib.build_backend import (
     BuildBackendError,
     BuildBackendProvision,
     validate_build_backend_wheelhouse,
+    verify_build_backend_install_target,
+    verify_installed_build_backend,
 )
 from auditlib.discovery import (
     HarnessAsset,
@@ -79,9 +81,15 @@ EXTERNAL_EXECUTABLE_PATTERN = re.compile(
     r"(?i)(?:command not found|executables? not available|"
     r"executable[^\n]*(?:not found|missing))"
 )
-BARE_EXECUTABLE_FILE_NOT_FOUND_PATTERN = re.compile(
-    r"(?i)FileNotFoundError:[^\n]*No such file or directory:\s*"
-    r"[\"'](?P<candidate>[^\"']+)[\"']"
+FILE_NOT_FOUND_PATTERN = re.compile(r"(?i)\bFileNotFoundError\b")
+SUBPROCESS_EXEC_CONTEXT_PATTERN = re.compile(
+    r"(?i)(?:subprocess\.py|_execute_child|posix_spawn|"
+    r"\bos\.exec(?:l|le|lp|lpe|v|ve|vp|vpe)\b|"
+    r"\bexec(?:ve|vp|vpe)\s*\()"
+)
+TRACEBACK_BLOCK_PATTERN = re.compile(
+    r"(?ms)^Traceback \(most recent call last\):\n"
+    r"(?P<body>.*?)(?=^Traceback \(most recent call last\):\n|\Z)"
 )
 
 
@@ -617,15 +625,57 @@ def _installed_checks(
                 "-r",
                 str(backend_requirements_path),
             ]
-            backend_result = _run_declared_probe(
-                asset,
-                "installed-build-backend",
-                backend_command,
-                timeout,
-                pip_environment,
-                allow_unisolated=allow_unisolated,
-                read_only=False,
+            install_target = verify_build_backend_install_target(
+                build_backend_provision,
+                environment_root,
+                temporary_root,
             )
+            if install_target.valid:
+                backend_result = _run_declared_probe(
+                    asset,
+                    "installed-build-backend",
+                    backend_command,
+                    timeout,
+                    pip_environment,
+                    allow_unisolated=allow_unisolated,
+                    read_only=False,
+                )
+            else:
+                backend_result = ExecutionResult(
+                    command=tuple(backend_command),
+                    status=Status.FAIL,
+                    exit_code=None,
+                    duration_seconds=0.0,
+                    stdout="",
+                    stderr="",
+                    message=(
+                        "refused unsafe build-backend install target; "
+                        f"{install_target.message}"
+                    ),
+                    execution_context=create_result.execution_context,
+                    started=False,
+                )
+            if backend_result.status is Status.PASS:
+                backend_verification = verify_installed_build_backend(
+                    build_backend_provision,
+                    environment_root,
+                    temporary_root,
+                )
+                if not backend_verification.valid:
+                    backend_result = ExecutionResult(
+                        command=backend_result.command,
+                        status=Status.FAIL,
+                        exit_code=backend_result.exit_code,
+                        duration_seconds=backend_result.duration_seconds,
+                        stdout=backend_result.stdout,
+                        stderr=backend_result.stderr,
+                        message=(
+                            f"{backend_result.message}; "
+                            f"{backend_verification.message}"
+                        ),
+                        execution_context=backend_result.execution_context,
+                        started=backend_result.started,
+                    )
             backend_outcome = _classify_installed_outcome(
                 backend_result,
                 stage="installed-build-backend",
@@ -1173,7 +1223,7 @@ def _classify_installed_outcome(
         and "executable became unavailable" in result.message.lower()
     ) or EXTERNAL_EXECUTABLE_PATTERN.search(evidence) or (
         stage == "installed-console-command"
-        and _has_bare_executable_file_not_found(evidence)
+        and _has_subprocess_exec_file_not_found(evidence)
     ):
         return OutcomeCategory.MISSING_EXTERNAL_EXECUTABLE
     if result.status is Status.BLOCKED:
@@ -1185,16 +1235,11 @@ def _classify_installed_outcome(
     return OutcomeCategory.EXECUTION_FAILURE
 
 
-def _has_bare_executable_file_not_found(evidence: str) -> bool:
-    match = BARE_EXECUTABLE_FILE_NOT_FOUND_PATTERN.search(evidence)
-    if match is None:
-        return False
-    candidate = match.group("candidate")
-    return (
-        candidate not in {".", ".."}
-        and "/" not in candidate
-        and "\\" not in candidate
-        and "." not in candidate
+def _has_subprocess_exec_file_not_found(evidence: str) -> bool:
+    return any(
+        FILE_NOT_FOUND_PATTERN.search(block.group("body"))
+        and SUBPROCESS_EXEC_CONTEXT_PATTERN.search(block.group("body"))
+        for block in TRACEBACK_BLOCK_PATTERN.finditer(evidence)
     )
 
 
