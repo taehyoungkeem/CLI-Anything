@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -16,6 +17,11 @@ SCHEMA_VERSION = 2
 SCOPE = "repository"
 _SEVERITIES = frozenset({"INFO", "WARNING", "ERROR"})
 _STATUSES = frozenset({"PASS", "FAIL", "BLOCKED", "NOT_APPLICABLE"})
+_SOURCE_LOCATION_RE = re.compile(
+    r"(?P<path>(?:<repo>/|(?:[A-Za-z]:)?/)?"
+    r"(?:[^\s,;:]+/)*[^\s,;:]+\.[A-Za-z][A-Za-z0-9]*):"
+    r"[0-9]+(?::[0-9]+)?"
+)
 
 
 class AuditBaselineError(ValueError):
@@ -73,17 +79,10 @@ def generate_baseline(
     )
     required_failures = sorted(
         {
-            _fingerprint(
-                {
-                    "asset_id": _string_field(check, "asset_id"),
-                    "check_id": _string_field(check, "check_id"),
-                    "profile": _string_field(check, "profile"),
-                    "tier": check.get("tier"),
-                    "evidence": _normalised_failure_evidence(check, root),
-                }
-            )
+            fingerprint
             for check in checks
             if _is_repository_required_failure(check, repository_asset_ids)
+            for fingerprint in _required_failure_fingerprints(check, root)
         }
     )
     body: dict[str, object] = {
@@ -311,6 +310,60 @@ def _normalised_failure_evidence(
     if root_text:
         normalized = normalized.replace(root_text, "<repo>")
     return normalized
+
+
+def _required_failure_fingerprints(
+    check: Mapping[str, object], root: Path
+) -> tuple[str, ...]:
+    occurrence_keys = sorted(_failure_occurrence_keys(check, root))
+    seen: dict[str, int] = {}
+    fingerprints: list[str] = []
+    for occurrence_key in occurrence_keys:
+        ordinal = seen.get(occurrence_key, 0) + 1
+        seen[occurrence_key] = ordinal
+        fingerprints.append(
+            _fingerprint(
+                {
+                    "asset_id": _string_field(check, "asset_id"),
+                    "check_id": _string_field(check, "check_id"),
+                    "profile": _string_field(check, "profile"),
+                    "tier": check.get("tier"),
+                    "evidence_occurrence": occurrence_key,
+                    "occurrence_ordinal": ordinal,
+                }
+            )
+        )
+    return tuple(fingerprints)
+
+
+def _failure_occurrence_keys(
+    check: Mapping[str, object], root: Path
+) -> tuple[str, ...]:
+    evidence = _normalised_failure_evidence(check, root)
+    locations = tuple(_SOURCE_LOCATION_RE.finditer(evidence))
+    if not locations:
+        return (_fingerprint({"evidence": evidence}),)
+
+    global_context = evidence[: locations[0].start()].strip(" \t,;:")
+    occurrences: list[str] = []
+    for index, location in enumerate(locations):
+        next_start = (
+            locations[index + 1].start()
+            if index + 1 < len(locations)
+            else len(evidence)
+        )
+        local_context = evidence[location.end() : next_start]
+        local_context = local_context.strip().rstrip(",;").strip()
+        occurrences.append(
+            _fingerprint(
+                {
+                    "path": location.group("path"),
+                    "global_context": global_context,
+                    "local_context": local_context,
+                }
+            )
+        )
+    return tuple(occurrences)
 
 
 def _baseline_errors(baseline: Mapping[str, object]) -> tuple[str, ...]:

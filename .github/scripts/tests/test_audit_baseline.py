@@ -47,12 +47,20 @@ def _report(
 def test_baseline_is_reproducible_and_contains_no_machine_paths(tmp_path):
     first_root = tmp_path / "machine-one" / "repo"
     second_root = tmp_path / "machine-two" / "repo"
+    first_report = _report(first_root, failures=("schema",))
+    first_report["checks"][0]["message"] = (
+        f"{first_root}/src/parser.py:10 unsafe XML parser call"
+    )
+    second_report = _report(second_root, failures=("schema",))
+    second_report["checks"][0]["message"] = (
+        f"{second_root}/src/parser.py:999 unsafe XML parser call"
+    )
 
     first = audit_baseline.generate_baseline(
-        _report(first_root, failures=("schema",)), first_root
+        first_report, first_root
     )
     second = audit_baseline.generate_baseline(
-        _report(second_root, failures=("schema",)), second_root
+        second_report, second_root
     )
 
     assert first == second
@@ -92,6 +100,91 @@ def test_new_occurrence_within_existing_failure_fails_the_gate(tmp_path):
         f"{repo_root}/parser.py:10 unsafe XML parser call; "
         f"{repo_root}/parser.py:20 unsafe XML parser call"
     )
+
+    comparison = audit_baseline.compare_baseline(
+        baseline,
+        current,
+        repo_root,
+        audit_exit=1,
+    )
+
+    assert comparison.ok is False
+    assert len(comparison.new_required_failures) == 1
+    assert comparison.resolved_required_failures == ()
+    assert comparison.exit_code == 1
+
+
+def test_line_only_shift_keeps_the_same_failure_occurrence(tmp_path):
+    repo_root = tmp_path / "repo"
+    baseline_report = _report(repo_root, failures=("security-unsafe-xml",))
+    baseline_report["checks"][0]["message"] = (
+        f"{repo_root}/parser.py:10 unsafe XML parser call"
+    )
+    baseline = audit_baseline.generate_baseline(baseline_report, repo_root)
+    current = _report(repo_root, failures=("security-unsafe-xml",))
+    current["checks"][0]["message"] = (
+        f"{repo_root}/parser.py:11 unsafe XML parser call"
+    )
+
+    comparison = audit_baseline.compare_baseline(
+        baseline,
+        current,
+        repo_root,
+        audit_exit=1,
+    )
+
+    assert comparison.ok is True
+    assert comparison.new_required_failures == ()
+    assert comparison.resolved_required_failures == ()
+    assert comparison.exit_code == 0
+
+
+def test_removing_one_of_two_occurrences_is_resolved_without_a_regression(
+    tmp_path,
+):
+    repo_root = tmp_path / "repo"
+    baseline_report = _report(repo_root, failures=("security-unsafe-xml",))
+    baseline_report["checks"][0]["message"] = (
+        f"{repo_root}/parser.py:10 unsafe XML parser call; "
+        f"{repo_root}/parser.py:20 unsafe XML parser call"
+    )
+    baseline = audit_baseline.generate_baseline(baseline_report, repo_root)
+    current = _report(repo_root, failures=("security-unsafe-xml",))
+    current["checks"][0]["message"] = (
+        f"{repo_root}/parser.py:20 unsafe XML parser call"
+    )
+
+    comparison = audit_baseline.compare_baseline(
+        baseline,
+        current,
+        repo_root,
+        audit_exit=1,
+    )
+
+    assert comparison.ok is True
+    assert comparison.new_required_failures == ()
+    assert len(comparison.resolved_required_failures) == 1
+    assert comparison.exit_code == 0
+
+
+@pytest.mark.parametrize(
+    "current_evidence",
+    [
+        "other.py:10 unsafe XML parser call",
+        "parser.py:10 unsafe JSON parser call",
+    ],
+)
+def test_different_file_or_semantic_evidence_is_a_new_occurrence(
+    tmp_path, current_evidence
+):
+    repo_root = tmp_path / "repo"
+    baseline_report = _report(repo_root, failures=("security-unsafe-xml",))
+    baseline_report["checks"][0]["message"] = (
+        f"{repo_root}/parser.py:10 unsafe XML parser call"
+    )
+    baseline = audit_baseline.generate_baseline(baseline_report, repo_root)
+    current = _report(repo_root, failures=("security-unsafe-xml",))
+    current["checks"][0]["message"] = f"{repo_root}/{current_evidence}"
 
     comparison = audit_baseline.compare_baseline(
         baseline,
