@@ -9,6 +9,7 @@ from packaging.requirements import Requirement
 
 import audit_assets
 from auditlib import installed_runtime
+from auditlib.artifacts import parse_audit_report
 from auditlib.build_backend import (
     BuildBackendLock,
     BuildBackendProvision,
@@ -22,7 +23,7 @@ from auditlib.installed_runtime import (
     resolve_locked_requirements,
     static_install_requires,
 )
-from auditlib.models import Status
+from auditlib.models import AuditReport, OutcomeCategory, Status
 
 
 def _wheel(
@@ -567,6 +568,151 @@ def test_installed_stages_cleanup_and_runtime_before_help_then_test_tooling(
     assert by_id["installed-build-backend-cleanup"].tier == 2
     assert by_id["installed-runtime-dependencies"].tier == 2
     assert by_id["installed-tests"].tier == 3
+
+
+@pytest.mark.parametrize(
+    ("wrapper", "argument"),
+    (
+        (installed_runtime._with_execution_status, Status.BLOCKED),
+        (installed_runtime._with_execution_message, "additional evidence"),
+    ),
+)
+def test_execution_result_wrappers_preserve_structured_outcome(
+    wrapper,
+    argument,
+) -> None:
+    result = ExecutionResult(
+        ("demo",),
+        Status.FAIL,
+        1,
+        0.1,
+        "",
+        "",
+        "descendant process cleanup failed",
+        "unisolated/user-trusted",
+        True,
+        outcome=OutcomeCategory.DESCENDANT_PROCESS_LEAK,
+    )
+
+    wrapped = wrapper(result, argument)
+
+    assert wrapped.outcome is OutcomeCategory.DESCENDANT_PROCESS_LEAK
+
+
+@pytest.mark.parametrize(
+    ("message", "result_outcome", "expected_outcome"),
+    (
+        ("command timed out after 0.100s", None, OutcomeCategory.TIMEOUT),
+        (
+            "descendant process cleanup failed",
+            OutcomeCategory.DESCENDANT_PROCESS_LEAK,
+            OutcomeCategory.DESCENDANT_PROCESS_LEAK,
+        ),
+    ),
+)
+def test_cleanup_failure_keeps_classified_outcome_and_policy_blocks_followups(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    message: str,
+    result_outcome: OutcomeCategory | None,
+    expected_outcome: OutcomeCategory,
+) -> None:
+    harness = tmp_path / "demo" / "agent-harness"
+    setup_path = harness / "setup.py"
+    setup_path.parent.mkdir(parents=True)
+    setup_path.write_text(
+        "from setuptools import setup\n"
+        "setup(name='cli-anything-demo', install_requires=[], "
+        "entry_points={'console_scripts': "
+        "['cli-anything-demo=cli_anything.demo.demo_cli:main']})\n",
+        encoding="utf-8",
+    )
+    asset = HarnessAsset(
+        "harness:demo",
+        "harness",
+        str(harness),
+        "repository",
+        package_name="demo",
+        setup_path=str(setup_path),
+    )
+    backend_lock = BuildBackendLock(
+        "setuptools",
+        "83.0.0",
+        "0" * 64,
+        "setuptools-83.0.0-py3-none-any.whl",
+        tmp_path / "requirements-build-backend.txt",
+    )
+    backend = BuildBackendProvision(
+        backend_lock,
+        tmp_path / "backend-wheelhouse",
+        tmp_path / "backend-wheelhouse" / backend_lock.filename,
+    )
+
+    def probe(asset, probe_id, command, timeout, environment, **kwargs):
+        if probe_id == "installed-build-backend-cleanup":
+            return ExecutionResult(
+                tuple(str(part) for part in command),
+                Status.FAIL,
+                1,
+                0.1,
+                "",
+                "",
+                message,
+                "unisolated/user-trusted",
+                True,
+                outcome=result_outcome,
+            )
+        return ExecutionResult(
+            tuple(str(part) for part in command),
+            Status.PASS,
+            0,
+            0.01,
+            "",
+            "",
+            "command completed successfully",
+            "unisolated/user-trusted",
+            True,
+        )
+
+    monkeypatch.setattr(audit_assets, "_run_declared_probe", probe)
+    monkeypatch.setattr(
+        audit_assets,
+        "purge_build_backend_install_target",
+        lambda *args, **kwargs: BuildBackendPurgeResult(
+            True, "backend traces absent"
+        ),
+    )
+    monkeypatch.setattr(
+        audit_assets,
+        "verify_installed_build_backend",
+        lambda *args, **kwargs: BuildBackendTreeVerification(True, "locked tree"),
+    )
+
+    checks = audit_assets._installed_checks(
+        (asset,),
+        5.0,
+        {"unsafe_actions": []},
+        allow_unisolated=True,
+        build_backend_provision=backend,
+        installed_wheelhouse=None,
+    )
+
+    by_id = {check.check_id: check for check in checks}
+    cleanup = by_id["installed-build-backend-cleanup"]
+    assert cleanup.status is Status.FAIL
+    assert cleanup.outcome is expected_outcome
+    for check_id in (
+        "installed-console-command",
+        "installed-runtime-dependencies",
+        "installed-tests",
+    ):
+        followup = by_id[check_id]
+        assert followup.status is Status.BLOCKED
+        assert followup.outcome is OutcomeCategory.POLICY_BLOCKED
+    parse_audit_report(
+        AuditReport((asset,), checks).to_dict(),
+        source="cleanup-failure.json",
+    )
 
 
 def test_uncovered_runtime_requirement_is_structured_blocked_without_pip_probe(

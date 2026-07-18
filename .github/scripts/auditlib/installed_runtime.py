@@ -12,7 +12,7 @@ import sys
 import tempfile
 import zipfile
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from email.parser import Parser
 from functools import partial
 from pathlib import Path
@@ -694,34 +694,14 @@ def _with_execution_status(
     result: ExecutionResult,
     status: Status,
 ) -> ExecutionResult:
-    return ExecutionResult(
-        command=result.command,
-        status=status,
-        exit_code=result.exit_code,
-        duration_seconds=result.duration_seconds,
-        stdout=result.stdout,
-        stderr=result.stderr,
-        message=result.message,
-        execution_context=result.execution_context,
-        started=result.started,
-    )
+    return replace(result, status=status)
 
 
 def _with_execution_message(
     result: ExecutionResult,
     detail: str,
 ) -> ExecutionResult:
-    return ExecutionResult(
-        command=result.command,
-        status=result.status,
-        exit_code=result.exit_code,
-        duration_seconds=result.duration_seconds,
-        stdout=result.stdout,
-        stderr=result.stderr,
-        message=f"{result.message}; {detail}",
-        execution_context=result.execution_context,
-        started=result.started,
-    )
+    return replace(result, message=f"{result.message}; {detail}")
 
 
 def render_installed_execution_check(
@@ -1308,6 +1288,10 @@ def run_installed_checks(
                     cleanup_purge.message,
                     install_result.execution_context,
                 )
+            cleanup_outcome = _classify_installed_outcome(
+                cleanup_result,
+                stage="installed-build-backend-cleanup",
+            )
             checks.append(
                 _execution_check(
                     asset,
@@ -1315,11 +1299,7 @@ def run_installed_checks(
                     "installed",
                     cleanup_result,
                     tier=2,
-                    outcome=(
-                        OutcomeCategory.SUCCESS
-                        if cleanup_result.status is Status.PASS
-                        else OutcomeCategory.EXECUTION_FAILURE
-                    ),
+                    outcome=cleanup_outcome,
                 )
             )
             if cleanup_result.status is not Status.PASS:
@@ -1332,14 +1312,14 @@ def run_installed_checks(
                             "build backend cleanup could not be proven",
                             execution_context=cleanup_result.execution_context,
                             tier=2,
-                            outcome=OutcomeCategory.EXECUTION_FAILURE,
+                            outcome=OutcomeCategory.POLICY_BLOCKED,
                         ),
                         *_blocked_installed_followups(
                             asset,
                             ("installed-runtime-dependencies", "installed-tests"),
                             "build backend cleanup could not be proven",
                             cleanup_result.execution_context,
-                            OutcomeCategory.EXECUTION_FAILURE,
+                            OutcomeCategory.POLICY_BLOCKED,
                         ),
                     ]
                 )
