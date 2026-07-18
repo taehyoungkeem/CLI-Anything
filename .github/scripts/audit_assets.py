@@ -49,6 +49,7 @@ from auditlib.execution import (
 from auditlib.installed_runtime import (
     InstalledAuditOperations,
     run_installed_checks,
+    static_console_command,
 )
 from auditlib.models import (
     AuditReport,
@@ -80,10 +81,6 @@ SAFE_ENVIRONMENT_NAMES = (
     "PATH",
     "SYSTEMROOT",
     "TMPDIR",
-)
-ENTRY_POINT_PATTERN = re.compile(
-    r"^([A-Za-z0-9_.-]+)\s*=\s*[A-Za-z_][A-Za-z0-9_.]*:"
-    r"[A-Za-z_][A-Za-z0-9_.]*$"
 )
 PYTHON_DEPENDENCY_PATTERN = re.compile(
     r"(?i)(?:ModuleNotFoundError|No module named)"
@@ -720,18 +717,8 @@ def _environment_executable(environment_root: Path, name: str) -> Path:
     return environment_root / directory / f"{name}{suffix}"
 
 
-def _console_command(setup_path: Path) -> str | None:
-    try:
-        tree = ast.parse(setup_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, SyntaxError):
-        return None
-    candidates = sorted(
-        match.group(1)
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Constant) and isinstance(node.value, str)
-        if (match := ENTRY_POINT_PATTERN.fullmatch(node.value.strip())) is not None
-    )
-    return candidates[0] if candidates else None
+def _console_command(setup_path: Path) -> str:
+    return static_console_command(setup_path)
 
 
 def _unsafe_source_action(

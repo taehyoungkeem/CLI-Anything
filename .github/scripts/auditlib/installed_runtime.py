@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import io
 import os
 import re
+import stat
 import sys
 import tempfile
 import zipfile
@@ -31,6 +33,10 @@ _LOCK_PATTERN = re.compile(
     r"^(?P<name>[A-Za-z0-9_.-]+)==(?P<version>[A-Za-z0-9_.!+~-]+) "
     r"--hash=sha256:(?P<sha256>[0-9a-f]{64})$"
 )
+_ENTRY_POINT_PATTERN = re.compile(
+    r"^([A-Za-z0-9_.-]+)\s*=\s*[A-Za-z_][A-Za-z0-9_.]*:"
+    r"[A-Za-z_][A-Za-z0-9_.]*$"
+)
 
 
 class InstalledRuntimeError(ValueError):
@@ -49,6 +55,11 @@ class LockedRequirement:
     def requirement_line(self) -> str:
         return f"{self.name}=={self.version} --hash=sha256:{self.sha256}"
 
+    @property
+    def filename(self) -> str:
+        distribution = self.name.replace("-", "_")
+        return f"{distribution}-{self.version}-py3-none-any.whl"
+
 
 @dataclass(frozen=True)
 class LockedWheel:
@@ -57,6 +68,18 @@ class LockedWheel:
     lock: LockedRequirement
     path: Path
     requires_dist: tuple[Requirement, ...]
+
+
+@dataclass(frozen=True)
+class LockedWheelhouse:
+    """The complete validated union of the applicable installed-tier locks."""
+
+    wheelhouse: Path
+    wheels: tuple[LockedWheel, ...]
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return tuple(wheel.lock.name for wheel in self.wheels)
 
 
 @dataclass(frozen=True)
@@ -93,38 +116,23 @@ class InstalledAuditOperations:
     classify_outcome: Callable[..., Any]
 
 
+@dataclass(frozen=True)
+class _StaticSetupMetadata:
+    keywords: dict[str, ast.expr]
+
+
 def static_install_requires(setup_path: Path) -> tuple[Requirement, ...]:
     """Return a harness's literal ``install_requires`` without executing setup.py."""
+    metadata = _static_setup_metadata(setup_path)
+    value = metadata.keywords.get("install_requires")
+    if value is None:
+        return ()
     try:
-        tree = ast.parse(setup_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, SyntaxError) as error:
+        values = ast.literal_eval(value)
+    except (ValueError, TypeError) as error:
         raise InstalledRuntimeError(
-            f"cannot statically read setup.py {setup_path}: {error}"
+            "setup.py install_requires must be a literal list or tuple"
         ) from error
-
-    values: object = ()
-    found = False
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or not _is_setup_call(node.func):
-            continue
-        if any(keyword.arg is None for keyword in node.keywords):
-            raise InstalledRuntimeError(
-                "setup.py uses a dynamic setup keyword mapping"
-            )
-        for keyword in node.keywords:
-            if keyword.arg != "install_requires":
-                continue
-            if found:
-                raise InstalledRuntimeError(
-                    "setup.py has more than one install_requires declaration"
-                )
-            found = True
-            try:
-                values = ast.literal_eval(keyword.value)
-            except (ValueError, TypeError) as error:
-                raise InstalledRuntimeError(
-                    "setup.py install_requires must be a literal list or tuple"
-                ) from error
 
     if not isinstance(values, (list, tuple)) or not all(
         isinstance(value, str) for value in values
@@ -140,14 +148,236 @@ def static_install_requires(setup_path: Path) -> tuple[Requirement, ...]:
         ) from error
 
 
+def static_console_command(setup_path: Path) -> str:
+    """Return one literal console script from the recognized setup() call."""
+    metadata = _static_setup_metadata(setup_path)
+    entry_points_node = metadata.keywords.get("entry_points")
+    if not isinstance(entry_points_node, ast.Dict):
+        raise InstalledRuntimeError(
+            "setup.py setup() must declare entry_points.console_scripts "
+            "in a literal mapping"
+        )
+    try:
+        entry_points = ast.literal_eval(entry_points_node)
+    except (ValueError, TypeError) as error:
+        raise InstalledRuntimeError(
+            "setup.py entry_points must be a literal mapping"
+        ) from error
+    if not isinstance(entry_points, dict):
+        raise InstalledRuntimeError(
+            "setup.py entry_points must be a literal mapping"
+        )
+    console_nodes = [
+        value
+        for key, value in zip(
+            entry_points_node.keys,
+            entry_points_node.values,
+            strict=True,
+        )
+        if isinstance(key, ast.Constant) and key.value == "console_scripts"
+    ]
+    if len(console_nodes) != 1 or "console_scripts" not in entry_points:
+        raise InstalledRuntimeError(
+            "setup.py entry_points must declare console_scripts exactly once"
+        )
+    console_node = console_nodes[0]
+    console_scripts = entry_points["console_scripts"]
+    if not isinstance(console_node, ast.List) or not isinstance(
+        console_scripts, list
+    ) or not all(isinstance(value, str) for value in console_scripts):
+        raise InstalledRuntimeError(
+            "setup.py console_scripts must be a literal string list"
+        )
+    if len(console_scripts) != 1:
+        raise InstalledRuntimeError(
+            "setup.py console_scripts must contain exactly one entry"
+        )
+    match = _ENTRY_POINT_PATTERN.fullmatch(console_scripts[0].strip())
+    if match is None:
+        raise InstalledRuntimeError(
+            "setup.py console_scripts entry must use name=module:function"
+        )
+    return match.group(1)
+
+
+def _static_setup_metadata(setup_path: Path) -> _StaticSetupMetadata:
+    try:
+        tree = ast.parse(setup_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, SyntaxError) as error:
+        raise InstalledRuntimeError(
+            f"cannot statically read setup.py {setup_path}: {error}"
+        ) from error
+
+    statements = tuple(_module_scope_statements(tree.body))
+    imported_paths: dict[tuple[str, ...], list[int]] = {}
+    binding_counts: dict[str, int] = {}
+    for statement in statements:
+        for local_name, setup_path_parts in _setup_import_bindings(statement):
+            binding_counts[local_name] = binding_counts.get(local_name, 0) + 1
+            if setup_path_parts is not None:
+                imported_paths.setdefault(setup_path_parts, []).append(
+                    statement.lineno
+                )
+
+    rebound_names: set[str] = set()
+    for statement in statements:
+        rebound_names.update(_statement_rebound_names(statement))
+
+    setup_calls: list[ast.Call] = []
+    for statement in statements:
+        if not isinstance(statement, ast.Expr) or not isinstance(
+            statement.value, ast.Call
+        ):
+            continue
+        call = statement.value
+        path = _expression_path(call.func)
+        import_lines = imported_paths.get(path, [])
+        if (
+            len(import_lines) == 1
+            and import_lines[0] < statement.lineno
+            and binding_counts.get(path[0]) == 1
+            and path[0] not in rebound_names
+        ):
+            setup_calls.append(call)
+
+    if len(setup_calls) != 1:
+        raise InstalledRuntimeError(
+            "setup.py must contain exactly one recognized setuptools/distutils "
+            f"setup() call; found {len(setup_calls)}"
+        )
+    call = setup_calls[0]
+    if call.args:
+        raise InstalledRuntimeError(
+            "setup.py setup() metadata must use keyword arguments"
+        )
+    if any(keyword.arg is None for keyword in call.keywords):
+        raise InstalledRuntimeError(
+            "setup.py uses a dynamic setup keyword mapping"
+        )
+    keywords: dict[str, ast.expr] = {}
+    for keyword in call.keywords:
+        assert keyword.arg is not None
+        if keyword.arg in keywords:
+            raise InstalledRuntimeError(
+                f"setup.py repeats setup() keyword: {keyword.arg}"
+            )
+        keywords[keyword.arg] = keyword.value
+    return _StaticSetupMetadata(keywords=keywords)
+
+
+def _module_scope_statements(
+    statements: Sequence[ast.stmt],
+) -> Sequence[ast.stmt]:
+    flattened: list[ast.stmt] = []
+    for statement in statements:
+        flattened.append(statement)
+        nested: list[Sequence[ast.stmt]] = []
+        if isinstance(statement, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+            nested.extend((statement.body, statement.orelse))
+        elif isinstance(statement, (ast.With, ast.AsyncWith)):
+            nested.append(statement.body)
+        elif isinstance(statement, ast.Try):
+            nested.extend(
+                (
+                    statement.body,
+                    *(handler.body for handler in statement.handlers),
+                    statement.orelse,
+                    statement.finalbody,
+                )
+            )
+        elif isinstance(statement, ast.Match):
+            nested.extend(case.body for case in statement.cases)
+        for child_statements in nested:
+            flattened.extend(_module_scope_statements(child_statements))
+    return flattened
+
+
+def _setup_import_bindings(
+    statement: ast.stmt,
+) -> tuple[tuple[str, tuple[str, ...] | None], ...]:
+    bindings: list[tuple[str, tuple[str, ...] | None]] = []
+    if isinstance(statement, ast.ImportFrom):
+        for imported in statement.names:
+            local_name = imported.asname or imported.name
+            setup_path: tuple[str, ...] | None = None
+            if (
+                statement.module in {"setuptools", "distutils.core"}
+                and imported.name == "setup"
+            ):
+                setup_path = (local_name,)
+            elif statement.module == "distutils" and imported.name == "core":
+                setup_path = (local_name, "setup")
+            bindings.append((local_name, setup_path))
+    elif isinstance(statement, ast.Import):
+        for imported in statement.names:
+            local_name = imported.asname or imported.name.split(".", 1)[0]
+            setup_path = None
+            if imported.name == "setuptools":
+                setup_path = (local_name, "setup")
+            elif imported.name == "distutils.core":
+                setup_path = (
+                    (local_name, "setup")
+                    if imported.asname
+                    else ("distutils", "core", "setup")
+                )
+            bindings.append((local_name, setup_path))
+    return tuple(bindings)
+
+
+def _statement_rebound_names(statement: ast.stmt) -> set[str]:
+    targets: list[ast.expr] = []
+    names: set[str] = set()
+    if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        names.add(statement.name)
+    elif isinstance(statement, ast.Assign):
+        targets.extend(statement.targets)
+    elif isinstance(statement, (ast.AnnAssign, ast.AugAssign)):
+        targets.append(statement.target)
+    elif isinstance(statement, ast.Delete):
+        targets.extend(statement.targets)
+    elif isinstance(statement, (ast.For, ast.AsyncFor)):
+        targets.append(statement.target)
+    elif isinstance(statement, (ast.With, ast.AsyncWith)):
+        targets.extend(
+            item.optional_vars
+            for item in statement.items
+            if item.optional_vars is not None
+        )
+    for target in targets:
+        names.update(
+            node.id
+            for node in ast.walk(target)
+            if isinstance(node, ast.Name)
+        )
+    return names
+
+
+def _expression_path(node: ast.expr) -> tuple[str, ...]:
+    if isinstance(node, ast.Name):
+        return (node.id,)
+    if isinstance(node, ast.Attribute):
+        parent = _expression_path(node.value)
+        return (*parent, node.attr) if parent else ()
+    return ()
+
+
 def resolve_locked_requirements(
     requirements: tuple[Requirement, ...],
     wheelhouse: Path | None,
     lock_path: Path,
+    *,
+    catalog: LockedWheelhouse | None = None,
 ) -> LockedDependencyPlan:
     """Resolve only the declared locked roots and their wheel-metadata closure."""
     root = _validated_wheelhouse(wheelhouse)
     locks = _load_requirement_lock(lock_path)
+    if catalog is None:
+        catalog = validate_locked_wheelhouse(root, (lock_path,))
+    elif catalog.wheelhouse != root:
+        raise InstalledRuntimeError(
+            "prevalidated installed wheelhouse does not match the requested path"
+        )
+    catalog_wheels = {wheel.lock.name: wheel for wheel in catalog.wheels}
     environment = default_environment()
     selected: dict[str, LockedWheel] = {}
     pending = list(requirements)
@@ -174,7 +404,11 @@ def resolve_locked_requirements(
             )
         if name in selected:
             continue
-        wheel = _load_locked_wheel(root, lock)
+        wheel = catalog_wheels.get(name)
+        if wheel is None or wheel.lock != lock:
+            raise InstalledRuntimeError(
+                f"locked wheel catalog does not contain {lock.requirement_line}"
+            )
         selected[name] = wheel
         pending.extend(wheel.requires_dist)
     return LockedDependencyPlan(
@@ -188,6 +422,90 @@ def write_selected_requirements(plan: LockedDependencyPlan, path: Path) -> None:
     path.write_text(
         "".join(f"{line}\n" for line in plan.requirement_lines),
         encoding="utf-8",
+    )
+
+
+def validate_locked_wheelhouse(
+    wheelhouse: Path | None,
+    lock_paths: Sequence[Path],
+) -> LockedWheelhouse:
+    """Validate that a wheelhouse is exactly the normalized lock union."""
+    root = _validated_wheelhouse(wheelhouse)
+    locks = _load_requirement_locks(lock_paths)
+    seen: dict[str, LockedWheel] = {}
+    try:
+        entries = sorted(root.iterdir(), key=lambda path: path.name)
+    except OSError as error:
+        raise InstalledRuntimeError(
+            f"cannot enumerate installed dependency wheelhouse {root}: {error}"
+        ) from error
+    for path in entries:
+        try:
+            metadata = path.lstat()
+        except OSError as error:
+            raise InstalledRuntimeError(
+                f"cannot inspect installed wheelhouse entry {path}: {error}"
+            ) from error
+        if stat.S_ISLNK(metadata.st_mode):
+            raise InstalledRuntimeError(
+                "installed wheelhouse entry must be a private regular file, "
+                f"not a symlink: {path.name}"
+            )
+        if not stat.S_ISREG(metadata.st_mode):
+            raise InstalledRuntimeError(
+                f"installed wheelhouse entry must be a regular file: {path.name}"
+            )
+        if metadata.st_nlink != 1:
+            raise InstalledRuntimeError(
+                f"installed wheelhouse entry must not be hard-linked: {path.name}"
+            )
+        if path.suffix != ".whl":
+            raise InstalledRuntimeError(
+                f"unexpected source or non-wheel file in wheelhouse: {path.name}"
+            )
+        try:
+            parsed_name, parsed_version, build, tags = parse_wheel_filename(path.name)
+        except (InvalidVersion, ValueError) as error:
+            raise InstalledRuntimeError(
+                f"malformed wheel filename in wheelhouse: {path.name}"
+            ) from error
+        name = canonicalize_name(parsed_name)
+        lock = locks.get(name)
+        if lock is None:
+            raise InstalledRuntimeError(
+                f"unexpected wheel distribution in wheelhouse: {path.name}"
+            )
+        if parsed_version != Version(lock.version):
+            raise InstalledRuntimeError(
+                f"unexpected wheel version in wheelhouse: {path.name}; "
+                f"expected {lock.version}"
+            )
+        if build:
+            raise InstalledRuntimeError(
+                f"unexpected wheel build tag in wheelhouse: {path.name}"
+            )
+        if {str(tag) for tag in tags} != {"py3-none-any"}:
+            raise InstalledRuntimeError(
+                f"unexpected wheel compatibility tag in wheelhouse: {path.name}"
+            )
+        if path.name != lock.filename:
+            raise InstalledRuntimeError(
+                f"unexpected or duplicate wheel candidate in wheelhouse: {path.name}; "
+                f"expected {lock.filename}"
+            )
+        if name in seen:
+            raise InstalledRuntimeError(
+                f"duplicate wheel candidate in wheelhouse: {path.name}"
+            )
+        seen[name] = _load_locked_wheel(path, lock)
+    missing = tuple(sorted(set(locks) - set(seen)))
+    if missing:
+        raise InstalledRuntimeError(
+            "locked wheel is missing for distributions: " + ", ".join(missing)
+        )
+    return LockedWheelhouse(
+        wheelhouse=root,
+        wheels=tuple(seen[name] for name in sorted(seen)),
     )
 
 
@@ -248,36 +566,35 @@ def _load_requirement_lock(path: Path) -> dict[str, LockedRequirement]:
     return locks
 
 
-def _load_locked_wheel(root: Path, lock: LockedRequirement) -> LockedWheel:
-    candidates: list[Path] = []
-    for path in sorted(root.glob("*.whl")):
-        try:
-            name, version, _, _ = parse_wheel_filename(path.name)
-        except (InvalidVersion, ValueError):
-            continue
-        if canonicalize_name(name) == lock.name and version == Version(lock.version):
-            candidates.append(path)
-    if not candidates:
+def _load_requirement_locks(
+    paths: Sequence[Path],
+) -> dict[str, LockedRequirement]:
+    if not paths:
         raise InstalledRuntimeError(
-            f"locked wheel is missing for {lock.name}=={lock.version}"
+            "installed wheelhouse validation requires at least one lock"
         )
-    matching: list[Path] = []
-    observed: list[str] = []
-    for path in candidates:
-        if path.is_symlink() or not path.is_file():
-            raise InstalledRuntimeError(f"locked wheel must be a regular file: {path}")
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        observed.append(f"{path.name}={digest}")
-        if digest == lock.sha256:
-            matching.append(path)
-    if len(matching) != 1:
+    locks: dict[str, LockedRequirement] = {}
+    for path in paths:
+        for name, lock in _load_requirement_lock(path).items():
+            previous = locks.get(name)
+            if previous is not None and previous != lock:
+                raise InstalledRuntimeError(
+                    f"installed dependency locks conflict for distribution: {name}"
+                )
+            locks[name] = lock
+    return locks
+
+
+def _load_locked_wheel(path: Path, lock: LockedRequirement) -> LockedWheel:
+    wheel_bytes = _read_private_regular_file(path)
+    digest = hashlib.sha256(wheel_bytes).hexdigest()
+    if digest != lock.sha256:
         raise InstalledRuntimeError(
             f"locked wheel sha256 mismatch for {lock.name}=={lock.version}; "
-            f"expected {lock.sha256}; observed {', '.join(observed)}"
+            f"expected {lock.sha256}; observed {path.name}={digest}"
         )
-    path = matching[0]
     try:
-        with zipfile.ZipFile(path) as archive:
+        with zipfile.ZipFile(io.BytesIO(wheel_bytes)) as archive:
             metadata_names = sorted(
                 name
                 for name in archive.namelist()
@@ -310,10 +627,25 @@ def _load_locked_wheel(root: Path, lock: LockedRequirement) -> LockedWheel:
     return LockedWheel(lock=lock, path=path, requires_dist=requires_dist)
 
 
-def _is_setup_call(node: ast.AST) -> bool:
-    return (isinstance(node, ast.Name) and node.id == "setup") or (
-        isinstance(node, ast.Attribute) and node.attr == "setup"
-    )
+def _read_private_regular_file(path: Path) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+        with os.fdopen(descriptor, "rb") as stream:
+            metadata = os.fstat(stream.fileno())
+            if not stat.S_ISREG(metadata.st_mode):
+                raise InstalledRuntimeError(
+                    f"locked wheel must be a regular file: {path}"
+                )
+            if metadata.st_nlink != 1:
+                raise InstalledRuntimeError(f"locked wheel is hard-linked: {path}")
+            return stream.read()
+    except InstalledRuntimeError:
+        raise
+    except OSError as error:
+        raise InstalledRuntimeError(
+            f"cannot read locked wheel without following links {path}: {error}"
+        ) from error
 
 
 def _locked_pip_command(
@@ -509,6 +841,16 @@ def run_installed_checks(
     _classify_installed_outcome = operations.classify_outcome
 
     checks: list[CheckResult] = []
+    installed_catalog: LockedWheelhouse | None = None
+    installed_catalog_error: InstalledRuntimeError | None = None
+    if installed_wheelhouse is not None:
+        try:
+            installed_catalog = validate_locked_wheelhouse(
+                installed_wheelhouse,
+                (runtime_lock_path, test_toolchain_lock_path),
+            )
+        except InstalledRuntimeError as error:
+            installed_catalog_error = error
     if allow_unisolated:
         if build_backend_provision is None:
             raise RuntimeError("installed build-backend preflight was not performed")
@@ -604,11 +946,17 @@ def run_installed_checks(
             ]
             try:
                 runtime_requirements = static_install_requires(setup_path)
+                if installed_catalog_error is not None:
+                    raise InstalledRuntimeError(
+                        "installed wheelhouse preflight blocked: "
+                        f"{installed_catalog_error}"
+                    )
                 runtime_plan = (
                     resolve_locked_requirements(
                         runtime_requirements,
                         installed_wheelhouse,
                         runtime_lock_path,
+                        catalog=installed_catalog,
                     )
                     if runtime_requirements
                     else None
@@ -1044,14 +1392,15 @@ def run_installed_checks(
                 )
                 continue
 
-            command_name = _console_command(setup_path)
-            if command_name is None:
+            try:
+                command_name = _console_command(setup_path)
+            except InstalledRuntimeError as error:
                 checks.append(
                     _failed(
                         asset,
                         "installed-console-command",
                         "installed",
-                        "setup.py has no statically readable console_scripts entry",
+                        f"setup.py console metadata blocked: {error}",
                         execution_context=UNISOLATED_CONTEXT,
                         tier=2,
                         outcome=OutcomeCategory.EXECUTION_FAILURE,
@@ -1126,6 +1475,7 @@ def run_installed_checks(
                     (pytest_root_requirement,),
                     installed_wheelhouse,
                     test_toolchain_lock_path,
+                    catalog=installed_catalog,
                 )
                 write_selected_requirements(test_plan, test_lock)
             except InstalledRuntimeError as error:

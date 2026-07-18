@@ -1693,13 +1693,19 @@ python3 .github/scripts/audit_assets.py \
   --markdown-out /tmp/installed-audit.md
 ```
 
-The audit reads each `setup.py` with Python's AST and accepts only a literal
-`install_requires`; it never executes setup metadata to discover dependencies.
-For each selected harness it installs only the declared locked roots and the
-transitive closure found in the locked wheels' `METADATA`, always with
-`--no-index --require-hashes --only-binary=:all: --no-deps`. A requirement,
-transitive dependency, wheel, or digest missing from the explicit lock and
-wheelhouse produces a per-harness `BLOCKED` result.
+The audit reads each `setup.py` with Python's AST and requires exactly one
+`setup()` call imported from setuptools or distutils. `install_requires` must
+be a literal string list or tuple; omission or a literal empty collection is
+the explicit no-dependency policy. Dynamic, ambiguous, or unrecognized setup
+metadata is blocked without execution. The installed console must likewise be
+exactly one literal `console_scripts` entry on that same call.
+
+The runtime and test wheelhouse must contain exactly the normalized union of
+the two locks—no extra, source, malformed, duplicate, linked, or alternate-tag
+files. For each selected harness the audit installs only the declared locked
+roots and the transitive closure found in locked wheel `METADATA`, always with
+`--no-index --require-hashes --only-binary=:all: --no-deps`. Missing or invalid
+requirements, wheels, or digests produce a per-harness `BLOCKED` result.
 
 Each fresh venv is staged deterministically: provision the locked build backend,
 perform the editable `--no-deps --no-build-isolation` install, purge and prove

@@ -85,6 +85,137 @@ def test_static_install_requires_blocks_dynamic_setup_kwargs(tmp_path: Path) -> 
         static_install_requires(setup_path)
 
 
+def _aliased_setup_path(tmp_path: Path) -> Path:
+    setup_path = tmp_path / "setup.py"
+    setup_path.write_text(
+        "from setuptools import setup as build_package\n"
+        "DECOY = 'pip=pip._internal.cli.main:main'\n"
+        "build_package(\n"
+        "    name='demo',\n"
+        "    install_requires=['click>=8'],\n"
+        "    entry_points={'console_scripts': ['demo=demo.cli:main']},\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    return setup_path
+
+
+def test_static_install_requires_supports_explicit_import_alias(
+    tmp_path: Path,
+) -> None:
+    setup_path = _aliased_setup_path(tmp_path)
+
+    requirements = static_install_requires(setup_path)
+
+    assert tuple(str(requirement) for requirement in requirements) == ("click>=8",)
+
+
+def test_static_console_command_supports_explicit_import_alias(
+    tmp_path: Path,
+) -> None:
+    setup_path = _aliased_setup_path(tmp_path)
+
+    command = installed_runtime.static_console_command(setup_path)
+
+    assert command == "demo"
+
+
+@pytest.mark.parametrize(
+    "source",
+    (
+        "DECOY = 'pip=pip._internal.cli.main:main'\n",
+        (
+            "def setup(**kwargs):\n"
+            "    return kwargs\n"
+            "setup(name='demo', install_requires=[])\n"
+        ),
+        (
+            "from setuptools import setup\n"
+            "setup(name='first', install_requires=[])\n"
+            "setup(name='second', install_requires=[])\n"
+        ),
+        (
+            "from setuptools import setup\n"
+            "dependencies = ['click>=8']\n"
+            "setup(name='demo', install_requires=dependencies)\n"
+        ),
+        (
+            "from setuptools import setup as build_package\n"
+            "del build_package\n"
+            "build_package(name='demo', install_requires=[])\n"
+        ),
+    ),
+)
+def test_static_install_requires_rejects_untrusted_or_ambiguous_setup_metadata(
+    tmp_path: Path,
+    source: str,
+) -> None:
+    setup_path = tmp_path / "setup.py"
+    setup_path.write_text(source, encoding="utf-8")
+
+    with pytest.raises(InstalledRuntimeError):
+        static_install_requires(setup_path)
+
+
+@pytest.mark.parametrize(
+    "install_requires",
+    ("", ", install_requires=[]"),
+)
+def test_unique_setup_call_may_explicitly_declare_no_dependencies(
+    tmp_path: Path,
+    install_requires: str,
+) -> None:
+    setup_path = tmp_path / "setup.py"
+    setup_path.write_text(
+        "from setuptools import setup\n"
+        f"setup(name='demo'{install_requires})\n",
+        encoding="utf-8",
+    )
+
+    assert static_install_requires(setup_path) == ()
+
+
+def test_static_console_command_ignores_decoy_strings_outside_entry_points(
+    tmp_path: Path,
+) -> None:
+    setup_path = tmp_path / "setup.py"
+    setup_path.write_text(
+        "from setuptools import setup\n"
+        "DECOY = 'pip=pip._internal.cli.main:main'\n"
+        "setup(name='demo', install_requires=[])\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(InstalledRuntimeError, match="console_scripts"):
+        installed_runtime.static_console_command(setup_path)
+
+
+@pytest.mark.parametrize(
+    "entry_points",
+    (
+        "ENTRIES",
+        (
+            "{'console_scripts': ["
+            "'demo=demo.cli:main', 'other=demo.cli:other']}"
+        ),
+    ),
+)
+def test_static_console_command_rejects_dynamic_or_multiple_entries(
+    tmp_path: Path,
+    entry_points: str,
+) -> None:
+    setup_path = tmp_path / "setup.py"
+    setup_path.write_text(
+        "from setuptools import setup\n"
+        "ENTRIES = {'console_scripts': ['demo=demo.cli:main']}\n"
+        f"setup(name='demo', install_requires=[], entry_points={entry_points})\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(InstalledRuntimeError):
+        installed_runtime.static_console_command(setup_path)
+
+
 def test_resolve_locked_requirements_selects_only_roots_and_transitive_closure(
     tmp_path: Path,
 ) -> None:
@@ -196,6 +327,97 @@ def test_symlinked_locked_wheel_blocks(tmp_path: Path) -> None:
             wheelhouse,
             lock_path,
         )
+
+
+def test_wheelhouse_rejects_unexpected_source_file(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheelhouse"
+    wheelhouse.mkdir()
+    _, line = _wheel(wheelhouse, "click", "8.4.2")
+    (wheelhouse / "click-8.4.2.tar.gz").write_bytes(b"unexpected source")
+    lock_path = tmp_path / "requirements-runtime.txt"
+    lock_path.write_text(line + "\n", encoding="utf-8")
+
+    with pytest.raises(InstalledRuntimeError, match="unexpected"):
+        resolve_locked_requirements(
+            (Requirement("click>=8"),),
+            wheelhouse,
+            lock_path,
+        )
+
+
+def test_wheelhouse_rejects_unexpected_wheel_version(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheelhouse"
+    wheelhouse.mkdir()
+    _, line = _wheel(wheelhouse, "click", "8.4.2")
+    _wheel(wheelhouse, "click", "8.4.1")
+    lock_path = tmp_path / "requirements-runtime.txt"
+    lock_path.write_text(line + "\n", encoding="utf-8")
+
+    with pytest.raises(InstalledRuntimeError, match="version"):
+        resolve_locked_requirements(
+            (Requirement("click>=8"),),
+            wheelhouse,
+            lock_path,
+        )
+
+
+def test_wheelhouse_rejects_malformed_wheel_filename(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheelhouse"
+    wheelhouse.mkdir()
+    _, line = _wheel(wheelhouse, "click", "8.4.2")
+    (wheelhouse / "malformed.whl").write_bytes(b"not a wheel")
+    lock_path = tmp_path / "requirements-runtime.txt"
+    lock_path.write_text(line + "\n", encoding="utf-8")
+
+    with pytest.raises(InstalledRuntimeError, match="malformed"):
+        resolve_locked_requirements(
+            (Requirement("click>=8"),),
+            wheelhouse,
+            lock_path,
+        )
+
+
+def test_wheelhouse_rejects_hard_linked_wheel(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheelhouse"
+    wheelhouse.mkdir()
+    wheel, line = _wheel(wheelhouse, "click", "8.4.2")
+    os.link(wheel, tmp_path / "outside-wheel-hardlink")
+    lock_path = tmp_path / "requirements-runtime.txt"
+    lock_path.write_text(line + "\n", encoding="utf-8")
+
+    with pytest.raises(InstalledRuntimeError, match="hard-linked"):
+        resolve_locked_requirements(
+            (Requirement("click>=8"),),
+            wheelhouse,
+            lock_path,
+        )
+
+
+def test_wheelhouse_accepts_exact_union_and_normalizes_duplicate_lock(
+    tmp_path: Path,
+) -> None:
+    wheelhouse = tmp_path / "wheelhouse"
+    wheelhouse.mkdir()
+    click_line = _wheel(wheelhouse, "click", "8.4.2")[1]
+    pygments_line = _wheel(wheelhouse, "pygments", "2.20.0")[1]
+    pytest_line = _wheel(wheelhouse, "pytest", "9.1.1")[1]
+    runtime_lock = tmp_path / "requirements-runtime.txt"
+    runtime_lock.write_text(
+        click_line + "\n" + pygments_line + "\n",
+        encoding="utf-8",
+    )
+    test_lock = tmp_path / "requirements-tests.txt"
+    test_lock.write_text(
+        pygments_line + "\n" + pytest_line + "\n",
+        encoding="utf-8",
+    )
+
+    catalog = installed_runtime.validate_locked_wheelhouse(
+        wheelhouse,
+        (runtime_lock, test_lock),
+    )
+
+    assert catalog.names == ("click", "pygments", "pytest")
 
 
 def test_selected_requirements_file_is_deterministic_and_hash_locked(
@@ -376,7 +598,10 @@ def test_uncovered_runtime_requirement_is_structured_blocked_without_pip_probe(
         _wheel(wheelhouse, "click", "8.4.2")[1] + "\n",
         encoding="utf-8",
     )
+    test_lock = tmp_path / "requirements-tests.txt"
+    test_lock.write_text("", encoding="utf-8")
     monkeypatch.setattr(audit_assets, "RUNTIME_LOCK_PATH", runtime_lock)
+    monkeypatch.setattr(audit_assets, "TEST_TOOLCHAIN_LOCK_PATH", test_lock)
     backend_lock = BuildBackendLock(
         "setuptools",
         "83.0.0",
@@ -431,6 +656,7 @@ def test_uncovered_runtime_requirement_is_structured_blocked_without_pip_probe(
     assert by_id["installed-runtime-dependencies"].outcome is (
         audit_assets.OutcomeCategory.MISSING_RUNTIME_PYTHON_DEPENDENCY
     )
+    assert "requests>=2.28" in by_id["installed-runtime-dependencies"].message
     assert by_id["installed-console-command"].status is Status.BLOCKED
     assert by_id["installed-tests"].status is Status.BLOCKED
     assert "installed-runtime-dependencies" not in calls
@@ -582,6 +808,71 @@ def test_real_click_harness_reaches_help_and_forced_installed_tests(
     assert marker.exists()
     assert "audit-assets-installed-" in marker.read_text(encoding="utf-8")
     assert "127.0.0.1:1" not in report_text
+
+
+def test_decoy_pip_constant_cannot_become_installed_console_command(
+    tmp_path: Path,
+) -> None:
+    backend_wheelhouse = os.environ.get("AUDIT_TEST_BUILD_BACKEND_WHEELHOUSE")
+    if not backend_wheelhouse:
+        pytest.skip("real locked build-backend wheelhouse is not configured")
+
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    codex_home.mkdir()
+    harness = repo_root / "demo" / "agent-harness"
+    package = harness / "cli_anything" / "demo"
+    package.mkdir(parents=True)
+    (harness / "setup.py").write_text(
+        "from setuptools import setup\n"
+        "DECOY = 'pip=pip._internal.cli.main:main'\n"
+        "setup(name='cli-anything-demo', version='0.1.0', "
+        "packages=['cli_anything', 'cli_anything.demo'])\n",
+        encoding="utf-8",
+    )
+    (harness / "cli_anything" / "__init__.py").write_text("", encoding="utf-8")
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    skill = (
+        "---\n"
+        "name: cli-anything-demo\n"
+        "description: Use when proving console metadata stays fail closed.\n"
+        "---\n"
+    )
+    (package / "skills").mkdir()
+    (package / "skills" / "SKILL.md").write_text(skill, encoding="utf-8")
+    canonical = repo_root / "skills" / "cli-anything-demo" / "SKILL.md"
+    canonical.parent.mkdir(parents=True)
+    canonical.write_text(skill, encoding="utf-8")
+    json_out = tmp_path / "audit.json"
+
+    audit_assets.main(
+        [
+            "--repo-root",
+            str(repo_root),
+            "--codex-home",
+            str(codex_home),
+            "--mode",
+            "installed",
+            "--select",
+            "harness:demo",
+            "--allow-unisolated-execution",
+            "--build-backend-wheelhouse",
+            backend_wheelhouse,
+            "--json-out",
+            str(json_out),
+            "--markdown-out",
+            str(tmp_path / "audit.md"),
+        ]
+    )
+
+    installed = {
+        check["check_id"]: check
+        for check in json.loads(json_out.read_text(encoding="utf-8"))["checks"]
+        if check["profile"] == "installed"
+    }
+    assert installed["installed-console-command"]["status"] == "FAIL"
+    assert installed["installed-console-command"]["command"] == []
+    assert installed["installed-tests"]["status"] == "BLOCKED"
 
 
 def test_undeclared_setuptools_import_is_blocked_after_cleanup(
