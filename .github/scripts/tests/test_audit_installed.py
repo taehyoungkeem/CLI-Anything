@@ -356,8 +356,14 @@ def test_installed_preflight_failure_keeps_offline_and_target_blocker_rows(
         and check["check_id"] == "installed-build-backend-preflight"
     )
 
-    assert set(offline) == {"offline-compile", "offline-tests"}
+    assert set(offline) == {
+        "offline-compile",
+        "offline-tests",
+        "source-integrity",
+    }
     assert offline["offline-compile"]["status"] == "PASS"
+    assert offline["source-integrity"]["status"] == "PASS"
+    assert offline["source-integrity"]["outcome"] == "success"
     assert set(installed) == {
         "installed-environment",
         "installed-build-backend",

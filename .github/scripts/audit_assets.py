@@ -7,13 +7,16 @@ import argparse
 import ast
 import os
 import re
+import stat
 import sys
 import tempfile
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from packaging.requirements import Requirement
 
+from auditlib import validation as audit_validation
 from auditlib.build_backend import (
     BuildBackendError,
     BuildBackendProvision,
@@ -36,6 +39,7 @@ from auditlib.discovery import (
     SkillRoot,
     discover_harnesses,
     discover_skills,
+    hash_tree,
 )
 from auditlib.execution import (
     BLOCKED_CONTEXT,
@@ -347,6 +351,328 @@ def _static_checks(
     return checks
 
 
+@dataclass(frozen=True)
+class _PrivateHarnessSnapshot:
+    asset: HarnessAsset | None
+    expected_hash: str
+    failure: str | None = None
+
+
+def _current_harness_hash(asset: HarnessAsset) -> tuple[str | None, str | None]:
+    try:
+        return hash_tree(Path(asset.path)), None
+    except (OSError, RuntimeError) as error:
+        return None, (
+            "original harness could not be hashed without following links "
+            f"({type(error).__name__})"
+        )
+
+
+def _copy_repository_root_files(source_root: Path, snapshot_root: Path) -> None:
+    """Copy repository-root regular support files through pinned no-follow fds."""
+    source_fd = audit_validation._open_directory_no_follow(
+        source_root, "repository root"
+    )
+    if source_fd is None:
+        raise audit_validation._UnsafeSnapshotError(
+            "repository root: path is missing"
+        )
+    try:
+        for name in sorted(os.listdir(source_fd)):
+            if name == ".git":
+                continue
+            try:
+                entry = os.stat(name, dir_fd=source_fd, follow_symlinks=False)
+            except OSError:
+                raise audit_validation._UnsafeSnapshotError(
+                    f"repository root support {name}: entry changed during scan"
+                ) from None
+            if stat.S_ISLNK(entry.st_mode):
+                raise audit_validation._UnsafeSnapshotError(
+                    f"repository root support {name}: symbolic link is unsafe"
+                )
+            if not stat.S_ISREG(entry.st_mode):
+                continue
+            audit_validation._copy_regular_file_from_fd(
+                source_fd,
+                name,
+                snapshot_root / name,
+                entry,
+                f"repository root support {name}",
+            )
+    finally:
+        os.close(source_fd)
+
+
+def _path_relative_to(root: Path, value: str, label: str) -> Path:
+    absolute_root = Path(os.path.abspath(os.fspath(root)))
+    candidate = Path(os.path.abspath(value))
+    try:
+        return candidate.relative_to(absolute_root)
+    except ValueError:
+        raise audit_validation._UnsafeSnapshotError(
+            f"{label}: path escapes the declared repository root"
+        ) from None
+
+
+def _remap_snapshot_path(
+    original_root: Path,
+    snapshot_root: Path,
+    value: str | None,
+    label: str,
+) -> str | None:
+    if value is None:
+        return None
+    return str(snapshot_root / _path_relative_to(original_root, value, label))
+
+
+def _prepare_private_harness_snapshot(
+    asset: HarnessAsset,
+    snapshot_container: Path,
+) -> _PrivateHarnessSnapshot:
+    """Copy one selected harness and its packaging context without links."""
+    current_hash, hash_error = _current_harness_hash(asset)
+    expected_hash = asset.content_hash or current_hash or ""
+    if hash_error is not None:
+        return _PrivateHarnessSnapshot(None, expected_hash, hash_error)
+    assert current_hash is not None
+    if current_hash != expected_hash:
+        return _PrivateHarnessSnapshot(
+            None,
+            expected_hash,
+            (
+                "original harness content hash changed before execution: "
+                f"expected {expected_hash}, found {current_hash}"
+            ),
+        )
+
+    original_repository = Path(asset.source_root or "").absolute()
+    original_harness = Path(asset.path).absolute()
+    snapshot_repository = snapshot_container / "repository"
+    try:
+        harness_relative = _path_relative_to(
+            original_repository, asset.path, "harness root"
+        )
+        os.mkdir(snapshot_container, 0o700)
+        os.mkdir(snapshot_repository, 0o700)
+        _copy_repository_root_files(original_repository, snapshot_repository)
+
+        snapshot_harness = snapshot_repository / harness_relative
+        if len(harness_relative.parts) > 1:
+            software_relative = harness_relative.parent
+            software_source = original_repository / software_relative
+            software_snapshot = snapshot_repository / software_relative
+            software_snapshot.parent.mkdir(parents=True, exist_ok=True)
+            copied = audit_validation._copy_optional_directory_to_snapshot(
+                software_source,
+                software_snapshot,
+                "software root",
+            )
+            if not copied:
+                raise audit_validation._UnsafeSnapshotError(
+                    "software root: path is missing"
+                )
+        else:
+            snapshot_harness.parent.mkdir(parents=True, exist_ok=True)
+            audit_validation._copy_asset_root_to_snapshot(
+                asset, snapshot_harness
+            )
+
+        snapshot_canonical = _remap_snapshot_path(
+            original_repository,
+            snapshot_repository,
+            asset.canonical_skill,
+            "canonical skill",
+        )
+        if asset.canonical_skill and snapshot_canonical:
+            canonical_source = Path(asset.canonical_skill).parent
+            canonical_snapshot = Path(snapshot_canonical).parent
+            if not canonical_snapshot.exists():
+                copied = audit_validation._copy_optional_directory_to_snapshot(
+                    canonical_source,
+                    canonical_snapshot,
+                    "canonical skill directory",
+                )
+                if not copied:
+                    snapshot_canonical = None
+
+        snapshot_setup = _remap_snapshot_path(
+            original_harness,
+            snapshot_harness,
+            asset.setup_path,
+            "setup.py",
+        )
+        snapshot_packaged = _remap_snapshot_path(
+            original_repository,
+            snapshot_repository,
+            asset.packaged_skill,
+            "packaged skill",
+        )
+        snapshot_tests = tuple(
+            str(
+                snapshot_harness
+                / _path_relative_to(original_harness, test_file, "test file")
+            )
+            for test_file in asset.test_files
+        )
+        snapshot_asset = replace(
+            asset,
+            path=str(snapshot_harness),
+            resolved_root=str(snapshot_harness),
+            resolved_path=str(snapshot_harness),
+            setup_path=snapshot_setup or str(snapshot_harness / "setup.py"),
+            source_root=str(snapshot_repository),
+            test_files=snapshot_tests,
+            canonical_skill=snapshot_canonical,
+            packaged_skill=snapshot_packaged,
+            content_hash=expected_hash,
+            is_symlink=False,
+            broken_symlink=False,
+            symlink_paths=(),
+        )
+        snapshot_hash = hash_tree(snapshot_harness)
+        if snapshot_hash != expected_hash:
+            raise audit_validation._UnsafeSnapshotError(
+                "private snapshot content hash differs from discovered harness"
+            )
+        after_copy_hash, after_copy_error = _current_harness_hash(asset)
+        if after_copy_error is not None or after_copy_hash != expected_hash:
+            detail = after_copy_error or (
+                "original harness content hash changed before execution: "
+                f"expected {expected_hash}, found {after_copy_hash}"
+            )
+            return _PrivateHarnessSnapshot(None, expected_hash, detail)
+    except audit_validation._UnsafeSnapshotError as error:
+        return _PrivateHarnessSnapshot(
+            None,
+            expected_hash,
+            f"private snapshot rejected unsafe source: {error.evidence}",
+        )
+    except (OSError, RuntimeError) as error:
+        return _PrivateHarnessSnapshot(
+            None,
+            expected_hash,
+            f"private snapshot could not be created ({type(error).__name__})",
+        )
+    return _PrivateHarnessSnapshot(snapshot_asset, expected_hash)
+
+
+def _private_home_environment(root: Path) -> dict[str, str]:
+    """Create audit-owned home and XDG locations below the private temp root."""
+    environment_root = root / "environment"
+    home = environment_root / "home"
+    config = environment_root / "xdg-config"
+    data = environment_root / "xdg-data"
+    cache = environment_root / "xdg-cache"
+    for directory in (home, config, data, cache):
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    environment = {
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(config),
+        "XDG_DATA_HOME": str(data),
+        "XDG_CACHE_HOME": str(cache),
+    }
+    if os.name == "nt":
+        environment["USERPROFILE"] = str(home)
+    return environment
+
+
+def _private_execution_environment(
+    private_home: Mapping[str, str],
+    additions: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    merged = dict(additions or {})
+    merged.update(private_home)
+    return _execution_environment(merged)
+
+
+def _source_integrity_check(
+    asset: HarnessAsset,
+    profile: str,
+    expected_hash: str,
+    *,
+    failure: str | None = None,
+) -> CheckResult:
+    if failure is None:
+        current_hash, hash_error = _current_harness_hash(asset)
+        if hash_error is not None:
+            failure = f"original harness hash verification failed after execution: {hash_error}"
+        elif current_hash != expected_hash:
+            failure = (
+                "original harness content hash changed after execution: "
+                f"expected {expected_hash}, found {current_hash}"
+            )
+    if failure is not None:
+        return CheckResult(
+            asset.asset_id,
+            "source-integrity",
+            profile,
+            Status.FAIL,
+            Severity.ERROR,
+            True,
+            failure,
+            execution_context=UNISOLATED_CONTEXT,
+            tier=2,
+            duration_seconds=0.0,
+            evidence_method="content-hash",
+            evidence_summary=failure,
+            remediation_hint=(
+                "Restore the original harness source, remove unsafe filesystem "
+                "entries, and rerun from a fresh inventory."
+            ),
+            outcome=OutcomeCategory.UNSAFE_SOURCE,
+        )
+    message = "original harness content hash remained unchanged"
+    return CheckResult(
+        asset.asset_id,
+        "source-integrity",
+        profile,
+        Status.PASS,
+        Severity.INFO,
+        True,
+        message,
+        execution_context=UNISOLATED_CONTEXT,
+        tier=2,
+        duration_seconds=0.0,
+        evidence_method="content-hash",
+        evidence_summary=f"verified original harness SHA-256 {expected_hash}",
+        remediation_hint="No remediation required.",
+        outcome=OutcomeCategory.SUCCESS,
+    )
+
+
+def _snapshot_blocked_checks(
+    asset: HarnessAsset,
+    profile: str,
+    message: str,
+) -> list[CheckResult]:
+    check_ids = (
+        ("offline-compile", 2),
+        ("offline-tests", 3),
+    ) if profile == "offline" else (
+        ("installed-environment", 2),
+        ("installed-build-backend", 2),
+        ("editable-install", 2),
+        ("installed-build-backend-cleanup", 2),
+        ("installed-runtime-dependencies", 2),
+        ("installed-console-command", 2),
+        ("installed-test-toolchain", 3),
+        ("installed-tests", 3),
+    )
+    return [
+        _blocked(
+            asset,
+            check_id,
+            profile,
+            f"private source snapshot unavailable: {message}",
+            execution_context=UNISOLATED_CONTEXT,
+            tier=tier,
+            outcome=OutcomeCategory.POLICY_BLOCKED,
+        )
+        for check_id, tier in check_ids
+    ]
+
+
 def _offline_checks(
     harnesses: Sequence[HarnessAsset],
     timeout: float,
@@ -357,93 +683,148 @@ def _offline_checks(
     checks: list[CheckResult] = []
     unsafe_actions = _unsafe_actions(policy)
     with tempfile.TemporaryDirectory(prefix="audit-assets-offline-") as temporary:
-        temporary_root = Path(temporary)
-        for index, asset in enumerate(harnesses):
-            cache_root = temporary_root / f"pycache-{index}"
-            environment = _execution_environment(
-                {
-                    "PYTHONPYCACHEPREFIX": str(cache_root),
-                    "PYTHONPATH": _python_path(Path(asset.path)),
-                }
-            )
-            compile_command = [
-                sys.executable,
-                "-m",
-                "compileall",
-                "-q",
-                str(Path(asset.path) / "cli_anything"),
-            ]
-            compile_result = _run_declared_probe(
-                asset,
-                "offline-compile",
-                compile_command,
-                timeout,
-                environment,
-                allow_unisolated=allow_unisolated,
-                read_only=False,
-            )
-            checks.append(
-                _execution_check(asset, "offline-compile", "offline", compile_result)
-            )
+        temporary_root = Path(temporary).resolve(strict=True)
+        for index, original_asset in enumerate(harnesses):
+            asset = original_asset
+            private_home: Mapping[str, str] = {}
+            snapshot: _PrivateHarnessSnapshot | None = None
+            if allow_unisolated:
+                snapshot_root = temporary_root / f"snapshot-{index}"
+                snapshot = _prepare_private_harness_snapshot(
+                    original_asset, snapshot_root
+                )
+                if snapshot.failure is not None:
+                    checks.append(
+                        _source_integrity_check(
+                            original_asset,
+                            "offline",
+                            snapshot.expected_hash,
+                            failure=snapshot.failure,
+                        )
+                    )
+                    checks.extend(
+                        _snapshot_blocked_checks(
+                            original_asset, "offline", snapshot.failure
+                        )
+                    )
+                    continue
+                assert snapshot.asset is not None
+                asset = snapshot.asset
+                private_home = _private_home_environment(snapshot_root)
 
-            test_files = _offline_test_files(asset)
-            if not test_files:
-                checks.append(
-                    _not_applicable(
-                        asset,
-                        "offline-tests",
-                        "offline",
-                        "no unit or explicitly offline test module is present",
-                        execution_context=(
-                            UNISOLATED_CONTEXT
-                            if allow_unisolated
-                            else BLOCKED_CONTEXT
-                        ),
-                    )
-                )
-                continue
-            test_command = [
-                sys.executable,
-                "-m",
-                "pytest",
-                *(str(path) for path in test_files),
-                "-q",
-                "-p",
-                "no:cacheprovider",
-            ]
-            unsafe = _unsafe_source_action(test_files, unsafe_actions)
-            if unsafe is not None:
-                checks.append(
-                    _blocked(
-                        asset,
-                        "offline-tests",
-                        "offline",
-                        f"refused test source containing unsafe action: {unsafe}",
-                        command=test_command,
-                        execution_context=(
-                            UNISOLATED_CONTEXT
-                            if allow_unisolated
-                            else BLOCKED_CONTEXT
-                        ),
-                    )
-                )
-                continue
-            test_environment = {
-                **environment,
-                "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            cache_root = temporary_root / f"pycache-{index}"
+            additions = {
+                "PYTHONPYCACHEPREFIX": str(cache_root),
+                "PYTHONPATH": _python_path(Path(asset.path)),
             }
-            test_result = _run_declared_probe(
+            environment = (
+                _private_execution_environment(private_home, additions)
+                if allow_unisolated
+                else _execution_environment(additions)
+            )
+            checks.extend(
+                _offline_asset_checks(
+                    asset,
+                    timeout,
+                    unsafe_actions,
+                    allow_unisolated=allow_unisolated,
+                    environment=environment,
+                )
+            )
+            if snapshot is not None:
+                checks.append(
+                    _source_integrity_check(
+                        original_asset,
+                        "offline",
+                        snapshot.expected_hash,
+                    )
+                )
+    return checks
+
+
+def _offline_asset_checks(
+    asset: HarnessAsset,
+    timeout: float,
+    unsafe_actions: frozenset[str],
+    *,
+    allow_unisolated: bool,
+    environment: Mapping[str, str],
+) -> list[CheckResult]:
+    checks: list[CheckResult] = []
+    compile_command = [
+        sys.executable,
+        "-m",
+        "compileall",
+        "-q",
+        str(Path(asset.path) / "cli_anything"),
+    ]
+    compile_result = _run_declared_probe(
+        asset,
+        "offline-compile",
+        compile_command,
+        timeout,
+        environment,
+        allow_unisolated=allow_unisolated,
+        read_only=False,
+    )
+    checks.append(
+        _execution_check(asset, "offline-compile", "offline", compile_result)
+    )
+
+    test_files = _offline_test_files(asset)
+    if not test_files:
+        checks.append(
+            _not_applicable(
                 asset,
                 "offline-tests",
-                test_command,
-                timeout,
-                test_environment,
-                allow_unisolated=allow_unisolated,
-                read_only=False,
+                "offline",
+                "no unit or explicitly offline test module is present",
+                execution_context=(
+                    UNISOLATED_CONTEXT if allow_unisolated else BLOCKED_CONTEXT
+                ),
             )
-            checks.append(
-                _execution_check(asset, "offline-tests", "offline", test_result)
+        )
+        return checks
+    test_command = [
+        sys.executable,
+        "-m",
+        "pytest",
+        *(str(path) for path in test_files),
+        "-q",
+        "-p",
+        "no:cacheprovider",
+    ]
+    unsafe = _unsafe_source_action(test_files, unsafe_actions)
+    if unsafe is not None:
+        checks.append(
+            _blocked(
+                asset,
+                "offline-tests",
+                "offline",
+                f"refused test source containing unsafe action: {unsafe}",
+                command=test_command,
+                execution_context=(
+                    UNISOLATED_CONTEXT if allow_unisolated else BLOCKED_CONTEXT
+                ),
             )
+        )
+        return checks
+    test_environment = {
+        **environment,
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+    }
+    test_result = _run_declared_probe(
+        asset,
+        "offline-tests",
+        test_command,
+        timeout,
+        test_environment,
+        allow_unisolated=allow_unisolated,
+        read_only=False,
+    )
+    checks.append(
+        _execution_check(asset, "offline-tests", "offline", test_result)
+    )
     return checks
 
 
@@ -515,6 +896,81 @@ def _installed_checks(
     build_backend_provision: BuildBackendProvision | None,
     installed_wheelhouse: Path | None,
 ) -> list[CheckResult]:
+    if not allow_unisolated:
+        return _run_installed_checks(
+            harnesses,
+            timeout,
+            policy,
+            allow_unisolated=False,
+            build_backend_provision=build_backend_provision,
+            installed_wheelhouse=installed_wheelhouse,
+            execution_environment=_execution_environment,
+        )
+
+    checks: list[CheckResult] = []
+    with tempfile.TemporaryDirectory(prefix="audit-assets-installed-") as temporary:
+        temporary_root = Path(temporary).resolve(strict=True)
+        private_home = _private_home_environment(temporary_root)
+        snapshots: list[tuple[HarnessAsset, _PrivateHarnessSnapshot]] = []
+        for index, original_asset in enumerate(harnesses):
+            snapshot = _prepare_private_harness_snapshot(
+                original_asset,
+                temporary_root / f"snapshot-{index}",
+            )
+            if snapshot.failure is not None:
+                checks.append(
+                    _source_integrity_check(
+                        original_asset,
+                        "installed",
+                        snapshot.expected_hash,
+                        failure=snapshot.failure,
+                    )
+                )
+                checks.extend(
+                    _snapshot_blocked_checks(
+                        original_asset, "installed", snapshot.failure
+                    )
+                )
+                continue
+            assert snapshot.asset is not None
+            snapshots.append((original_asset, snapshot))
+
+        checks.extend(
+            _run_installed_checks(
+                [snapshot.asset for _, snapshot in snapshots if snapshot.asset],
+                timeout,
+                policy,
+                allow_unisolated=True,
+                build_backend_provision=build_backend_provision,
+                installed_wheelhouse=installed_wheelhouse,
+                execution_environment=lambda additions=None: (
+                    _private_execution_environment(private_home, additions)
+                ),
+            )
+        )
+        checks.extend(
+            _source_integrity_check(
+                original_asset,
+                "installed",
+                snapshot.expected_hash,
+            )
+            for original_asset, snapshot in snapshots
+        )
+    return checks
+
+
+def _run_installed_checks(
+    harnesses: Sequence[HarnessAsset],
+    timeout: float,
+    policy: Mapping[str, object],
+    *,
+    allow_unisolated: bool,
+    build_backend_provision: BuildBackendProvision | None,
+    installed_wheelhouse: Path | None,
+    execution_environment: Callable[
+        [Mapping[str, str] | None], dict[str, str]
+    ],
+) -> list[CheckResult]:
     return run_installed_checks(
         harnesses,
         timeout,
@@ -528,7 +984,7 @@ def _installed_checks(
         operations=InstalledAuditOperations(
             unsafe_source_action=_unsafe_source_action,
             run_probe=_run_declared_probe,
-            execution_environment=_execution_environment,
+            execution_environment=execution_environment,
             environment_executable=_environment_executable,
             purge_backend=purge_build_backend_install_target,
             verify_backend=verify_installed_build_backend,
@@ -703,6 +1159,7 @@ def _run_declared_probe(
         policy=execution_policy,
         probe=probe,
         require_read_only=require_read_only,
+        working_directory=asset.path,
     )
 
 

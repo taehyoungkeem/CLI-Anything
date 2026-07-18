@@ -10,6 +10,8 @@ import pytest
 
 import audit_assets
 from audit_assets import main as audit_main
+from auditlib.artifacts import parse_audit_report
+from auditlib.discovery import discover_harnesses
 from auditlib.execution import (
     ExecutionPolicy,
     ProbeSpec,
@@ -1167,6 +1169,297 @@ def test_explicit_unisolated_offline_checks_are_labeled_and_structured(tmp_path)
     assert checks["offline-compile"]["duration_seconds"] >= 0
     assert checks["offline-tests"]["duration_seconds"] >= 0
     assert checks["offline-compile"]["evidence_method"] == "subprocess"
+
+
+def test_authorized_offline_tests_write_only_to_private_repository_snapshot(
+    tmp_path, monkeypatch
+):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    harness = _harness(repo_root)
+    _write(repo_root / "CONTRIBUTING.md", "fixture contribution rules\n")
+    _write(repo_root / "registry.json", "{}\n")
+    _write(repo_root / "demo" / "SUPPORT.md", "software support\n")
+    marker = harness / "source-write-marker.txt"
+    original_home = tmp_path / "original-home"
+    original_config = tmp_path / "original-xdg-config"
+    original_data = tmp_path / "original-xdg-data"
+    original_cache = tmp_path / "original-xdg-cache"
+    for directory in (
+        original_home,
+        original_config,
+        original_data,
+        original_cache,
+    ):
+        directory.mkdir()
+    monkeypatch.setenv("HOME", str(original_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(original_config))
+    monkeypatch.setenv("XDG_DATA_HOME", str(original_data))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(original_cache))
+    monkeypatch.chdir(repo_root)
+    setup_before = (harness / "setup.py").read_bytes()
+    test_path = harness / "cli_anything" / "demo" / "tests" / "test_core.py"
+    _write(
+        test_path,
+        test_path.read_text(encoding="utf-8")
+        + "\nfrom pathlib import Path\n\n"
+        "def test_private_repository_layout_and_source_write():\n"
+        "    harness = Path(__file__).resolve().parents[3]\n"
+        "    software = harness.parent\n"
+        "    repository = software.parent\n"
+        "    assert (repository / 'CONTRIBUTING.md').is_file()\n"
+        "    assert (repository / 'registry.json').is_file()\n"
+        "    assert (software / 'SUPPORT.md').is_file()\n"
+        "    assert (repository / 'skills' / 'cli-anything-demo' / "
+        "'SKILL.md').is_file()\n"
+        "    (harness / 'source-write-marker.txt').write_text('snapshot only')\n"
+        "    Path('cwd-write-marker.txt').write_text('private')\n"
+        "    Path.home().joinpath('home-write-marker.txt').write_text('private')\n"
+        "    for name in ('XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME'):\n"
+        "        Path(__import__('os').environ[name]).joinpath("
+        "f'{name}.marker').write_text('private')\n",
+    )
+    repository_before = audit_assets.hash_tree(repo_root)
+    codex_home.mkdir()
+    json_out = tmp_path / "audit.json"
+    args = _cli_args(
+        repo_root,
+        codex_home,
+        "offline",
+        json_out,
+        tmp_path / "audit.md",
+    )
+    args.extend(["--select", "harness:demo", "--allow-unisolated-execution"])
+
+    assert audit_main(args) == 0
+
+    payload = json.loads(json_out.read_text(encoding="utf-8"))
+    parse_audit_report(payload, source="private-offline.json")
+    checks = {
+        (check["check_id"], check["profile"]): check
+        for check in payload["checks"]
+        if check["asset_id"] == "harness:demo"
+    }
+    assert checks[("offline-tests", "offline")]["status"] == "PASS"
+    integrity = checks[("source-integrity", "offline")]
+    assert integrity["status"] == "PASS"
+    assert integrity["outcome"] == "success"
+    assert integrity["evidence_method"] == "content-hash"
+    assert integrity["duration_seconds"] == 0.0
+    assert not marker.exists()
+    assert not (repo_root / "cwd-write-marker.txt").exists()
+    assert (harness / "setup.py").read_bytes() == setup_before
+    assert not (original_home / "home-write-marker.txt").exists()
+    assert not any(original_config.iterdir())
+    assert not any(original_data.iterdir())
+    assert not any(original_cache.iterdir())
+    assert audit_assets.hash_tree(repo_root) == repository_before
+    inventory = next(
+        asset for asset in payload["assets"] if asset["asset_id"] == "harness:demo"
+    )
+    assert inventory["path"] == str(harness)
+
+
+def test_authorized_installed_runner_receives_only_private_remapped_snapshot(
+    tmp_path, monkeypatch
+):
+    repo_root = tmp_path / "repo"
+    harness = _harness(repo_root)
+    _write(repo_root / "CONTRIBUTING.md", "fixture contribution rules\n")
+    _write(repo_root / "registry.json", "{}\n")
+    _write(repo_root / "demo" / "SUPPORT.md", "software support\n")
+    original_home = tmp_path / "installed-original-home"
+    original_config = tmp_path / "installed-original-config"
+    for directory in (original_home, original_config):
+        directory.mkdir()
+    monkeypatch.setenv("HOME", str(original_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(original_config))
+    [asset] = discover_harnesses(repo_root)
+    setup_before = (harness / "setup.py").read_bytes()
+    repository_before = audit_assets.hash_tree(repo_root)
+    snapshot_paths: list[Path] = []
+    private_home_paths: list[Path] = []
+
+    def source_writing_installed_runner(harnesses, _timeout, **kwargs):
+        [snapshot] = harnesses
+        snapshot_harness = Path(snapshot.path)
+        snapshot_repository = Path(snapshot.source_root)
+        snapshot_paths.append(snapshot_harness)
+        assert snapshot_harness != harness
+        assert snapshot_harness.parent.name == "demo"
+        assert Path(snapshot.setup_path) == snapshot_harness / "setup.py"
+        assert Path(snapshot.canonical_skill or "") == (
+            snapshot_repository / "skills" / "cli-anything-demo" / "SKILL.md"
+        )
+        assert (snapshot_repository / "CONTRIBUTING.md").is_file()
+        assert (snapshot_harness.parent / "SUPPORT.md").is_file()
+        (snapshot_harness / "source-write-marker.txt").write_text(
+            "snapshot only", encoding="utf-8"
+        )
+        environment = kwargs["operations"].execution_environment()
+        private_home = Path(environment["HOME"])
+        private_config = Path(environment["XDG_CONFIG_HOME"])
+        private_home_paths.append(private_home)
+        assert private_home != original_home
+        assert private_config != original_config
+        private_home.joinpath("installed-home-marker.txt").write_text("private")
+        private_config.joinpath("installed-config-marker.txt").write_text("private")
+        return []
+
+    monkeypatch.setattr(
+        audit_assets, "run_installed_checks", source_writing_installed_runner
+    )
+
+    checks = audit_assets._installed_checks(
+        [asset],
+        2.0,
+        {},
+        allow_unisolated=True,
+        build_backend_provision=object(),
+        installed_wheelhouse=None,
+    )
+    parse_audit_report(
+        AuditReport((asset,), checks).to_dict(),
+        source="private-installed.json",
+    )
+
+    integrity = next(check for check in checks if check.check_id == "source-integrity")
+    assert integrity.profile == "installed"
+    assert integrity.status is Status.PASS
+    assert integrity.outcome is OutcomeCategory.SUCCESS
+    assert not (harness / "source-write-marker.txt").exists()
+    assert (harness / "setup.py").read_bytes() == setup_before
+    assert audit_assets.hash_tree(repo_root) == repository_before
+    assert snapshot_paths and not snapshot_paths[0].exists()
+    assert private_home_paths and not private_home_paths[0].exists()
+    assert not any(original_home.iterdir())
+    assert not any(original_config.iterdir())
+
+
+def test_authorized_offline_snapshot_rejects_symlink_inputs_deterministically(
+    tmp_path, monkeypatch
+):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    harness = _harness(repo_root)
+    outside = tmp_path / "outside.py"
+    outside.write_text("outside bytes\n", encoding="utf-8")
+    (harness / "cli_anything" / "demo" / "linked.py").symlink_to(outside)
+    codex_home.mkdir()
+
+    def unexpected_probe(*_args, **_kwargs):
+        raise AssertionError("unsafe snapshot must block before probe execution")
+
+    monkeypatch.setattr(audit_assets, "_run_declared_probe", unexpected_probe)
+    rendered: list[tuple[str, str]] = []
+    for suffix in ("first", "second"):
+        json_out = tmp_path / f"audit-{suffix}.json"
+        markdown_out = tmp_path / f"audit-{suffix}.md"
+        args = _cli_args(
+            repo_root,
+            codex_home,
+            "offline",
+            json_out,
+            markdown_out,
+        )
+        args.extend(
+            ["--select", "harness:demo", "--allow-unisolated-execution"]
+        )
+        assert audit_main(args) == 1
+        rendered.append(
+            (
+                json_out.read_text(encoding="utf-8"),
+                markdown_out.read_text(encoding="utf-8"),
+            )
+        )
+
+    assert rendered[0] == rendered[1]
+    payload = json.loads(rendered[0][0])
+    parse_audit_report(payload, source="unsafe-snapshot.json")
+    checks = {
+        check["check_id"]: check
+        for check in payload["checks"]
+        if check["asset_id"] == "harness:demo" and check["profile"] == "offline"
+    }
+    assert checks["source-integrity"]["status"] == "FAIL"
+    assert checks["source-integrity"]["outcome"] == "unsafe-source"
+    assert checks["offline-compile"]["status"] == "BLOCKED"
+    assert checks["offline-tests"]["status"] == "BLOCKED"
+    assert "symbolic link" in checks["source-integrity"]["message"]
+    assert outside.read_bytes() == b"outside bytes\n"
+
+
+def test_offline_source_integrity_precheck_blocks_stale_discovered_asset(
+    tmp_path, monkeypatch
+):
+    repo_root = tmp_path / "repo"
+    harness = _harness(repo_root)
+    [asset] = discover_harnesses(repo_root)
+    (harness / "setup.py").write_text("changed after discovery\n", encoding="utf-8")
+
+    def unexpected_probe(*_args, **_kwargs):
+        raise AssertionError("stale source must block before probe execution")
+
+    monkeypatch.setattr(audit_assets, "_run_declared_probe", unexpected_probe)
+
+    checks = audit_assets._offline_checks(
+        [asset], 2.0, {}, allow_unisolated=True
+    )
+
+    integrity = next(check for check in checks if check.check_id == "source-integrity")
+    assert integrity.status is Status.FAIL
+    assert integrity.outcome is OutcomeCategory.UNSAFE_SOURCE
+    assert "before execution" in integrity.message
+    assert {
+        check.status
+        for check in checks
+        if check.check_id in {"offline-compile", "offline-tests"}
+    } == {Status.BLOCKED}
+
+
+def test_offline_source_integrity_postcheck_detects_original_change_during_probe(
+    tmp_path, monkeypatch
+):
+    repo_root = tmp_path / "repo"
+    harness = _harness(repo_root)
+    [asset] = discover_harnesses(repo_root)
+    original_setup = harness / "setup.py"
+    mutated = False
+
+    def mutating_probe(
+        _asset,
+        _probe_id,
+        command,
+        _timeout,
+        _environment,
+        **_kwargs,
+    ):
+        nonlocal mutated
+        if not mutated:
+            original_setup.write_text("changed during execution\n", encoding="utf-8")
+            mutated = True
+        return audit_assets.ExecutionResult(
+            tuple(str(part) for part in command),
+            Status.PASS,
+            0,
+            0.0,
+            "",
+            "",
+            "command passed",
+            "unisolated/user-trusted",
+            True,
+        )
+
+    monkeypatch.setattr(audit_assets, "_run_declared_probe", mutating_probe)
+
+    checks = audit_assets._offline_checks(
+        [asset], 2.0, {}, allow_unisolated=True
+    )
+
+    integrity = next(check for check in checks if check.check_id == "source-integrity")
+    assert integrity.status is Status.FAIL
+    assert integrity.outcome is OutcomeCategory.UNSAFE_SOURCE
+    assert "after execution" in integrity.message
 
 
 def test_missing_offline_python_dependency_is_blocked_not_failed(tmp_path):

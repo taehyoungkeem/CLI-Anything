@@ -318,6 +318,7 @@ def run_checked(
     policy: ExecutionPolicy | None = None,
     probe: ProbeSpec | None = None,
     require_read_only: bool = False,
+    working_directory: str | os.PathLike[str] | None = None,
 ) -> ExecutionResult:
     """Run one exact authorized probe with bounded, redacted evidence."""
     command_parts = _normalise_command(command)
@@ -374,6 +375,11 @@ def run_checked(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=environment,
+            cwd=(
+                None
+                if working_directory is None
+                else os.fspath(working_directory)
+            ),
             start_new_session=os.name == "posix",
             creationflags=(
                 getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
