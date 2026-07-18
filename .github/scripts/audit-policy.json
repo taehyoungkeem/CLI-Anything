@@ -1,5 +1,635 @@
 {
-  "backend_probes": {},
+  "backend_probes": {
+    "harness:3MF": {
+      "unsupported_reason": {
+        "code": "no-external-backend",
+        "message": "The backend is an in-process file-format library, and audit policy prohibits importing target packages.",
+        "requirements": [
+          {"kind": "python-package", "name": "numpy"},
+          {"kind": "python-package", "name": "trimesh"}
+        ]
+      }
+    },
+    "harness:QGIS": {
+      "probe_kind": "executable_available",
+      "executable": "qgis_process",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:adguardhome": {
+      "unsupported_reason": {
+        "code": "local-network-service",
+        "message": "Availability requires contacting the local AdGuard Home HTTP API, and audit probes never open network connections.",
+        "requirements": [
+          {"kind": "service", "name": "AdGuard Home HTTP API"},
+          {"kind": "network", "name": "local HTTP"}
+        ]
+      }
+    },
+    "harness:anygen": {
+      "unsupported_reason": {
+        "code": "authenticated-remote-service",
+        "message": "The only backend requires authenticated AnyGen cloud access, which audit probes prohibit.",
+        "requirements": [
+          {"kind": "service", "name": "AnyGen API"},
+          {"kind": "environment", "name": "ANYGEN_API_KEY"},
+          {"kind": "network", "name": "remote HTTPS"}
+        ]
+      }
+    },
+    "harness:audacity": {
+      "probe_kind": "executable_available",
+      "executable": "sox",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:blender": {
+      "probe_kind": "executable_available",
+      "executable": "blender",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:browser": {
+      "unsupported_reason": {
+        "code": "interactive-application",
+        "message": "The backend requires DOMShell plus an interactive browser extension, and a safe audit cannot start or control that application.",
+        "requirements": [
+          {"kind": "application", "name": "DOMShell browser extension"},
+          {"kind": "executable", "name": "npx"},
+          {"kind": "network", "name": "browser page access"}
+        ]
+      }
+    },
+    "harness:calibre": {
+      "probe_kind": "executable_available",
+      "executable": "calibredb",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:cc-switch": {
+      "unsupported_reason": {
+        "code": "no-external-backend",
+        "message": "The harness operates on local provider configuration and its SQLite database, with no standalone backend executable to probe.",
+        "requirements": [
+          {"kind": "path", "name": "CCSwitch SQLite database"},
+          {"kind": "environment", "name": "CCSWITCH_HOME"}
+        ]
+      }
+    },
+    "harness:chromadb": {
+      "unsupported_reason": {
+        "code": "local-network-service",
+        "message": "Availability requires a ChromaDB heartbeat over local HTTP, and audit probes never open network connections.",
+        "requirements": [
+          {"kind": "service", "name": "ChromaDB server"},
+          {"kind": "network", "name": "local HTTP port 8000"}
+        ]
+      }
+    },
+    "harness:cloudanalyzer": {
+      "unsupported_reason": {
+        "code": "no-external-backend",
+        "message": "CloudAnalyzer is an in-process Python backend, and audit policy prohibits importing target packages.",
+        "requirements": [
+          {"kind": "python-package", "name": "cloudanalyzer"}
+        ]
+      }
+    },
+    "harness:cloudcompare": {
+      "probe_kind": "executable_available",
+      "executable": "CloudCompare",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:comfyui": {
+      "unsupported_reason": {
+        "code": "local-network-service",
+        "message": "Availability requires contacting the local ComfyUI HTTP service, and audit probes never open network connections.",
+        "requirements": [
+          {"kind": "service", "name": "ComfyUI API"},
+          {"kind": "network", "name": "local HTTP"}
+        ]
+      }
+    },
+    "harness:dify-workflow": {
+      "probe_kind": "executable_available",
+      "executable": "dify-workflow",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:drawio": {
+      "probe_kind": "executable_available",
+      "executable": "drawio",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:eez-studio": {
+      "probe_kind": "executable_available",
+      "executable": "node",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:eth2-quickstart": {
+      "unsupported_reason": {
+        "code": "platform-specific-installation",
+        "message": "The backend is a repository-local wrapper script whose availability depends on an external eth2-quickstart checkout rather than one fixed executable.",
+        "requirements": [
+          {"kind": "path", "name": "eth2-quickstart repository"},
+          {"kind": "executable", "name": "repository wrapper script"}
+        ]
+      }
+    },
+    "harness:exa": {
+      "unsupported_reason": {
+        "code": "authenticated-remote-service",
+        "message": "The only backend requires authenticated Exa API access, which audit probes prohibit.",
+        "requirements": [
+          {"kind": "service", "name": "Exa API"},
+          {"kind": "environment", "name": "EXA_API_KEY"},
+          {"kind": "network", "name": "remote HTTPS"}
+        ]
+      }
+    },
+    "harness:firefly-iii": {
+      "unsupported_reason": {
+        "code": "authenticated-remote-service",
+        "message": "The only backend requires an authenticated Firefly III server, which audit probes prohibit.",
+        "requirements": [
+          {"kind": "service", "name": "Firefly III API"},
+          {"kind": "environment", "name": "FIREFLY_III_PAT"},
+          {"kind": "environment", "name": "FIREFLY_III_BASE_URL"},
+          {"kind": "network", "name": "HTTP service"}
+        ]
+      }
+    },
+    "harness:freecad": {
+      "probe_kind": "executable_available",
+      "executable": "freecadcmd",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:gimp": {
+      "probe_kind": "executable_available",
+      "executable": "gimp",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:godot": {
+      "probe_kind": "executable_available",
+      "executable": "godot",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:inkscape": {
+      "probe_kind": "executable_available",
+      "executable": "inkscape",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:intelwatch": {
+      "probe_kind": "executable_available",
+      "executable": "npx",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:iterm2": {
+      "unsupported_reason": {
+        "code": "interactive-application",
+        "message": "Availability requires a running iTerm2 application and its session API, which a safe audit cannot start or control.",
+        "requirements": [
+          {"kind": "application", "name": "iTerm2"},
+          {"kind": "service", "name": "iTerm2 Python API"},
+          {"kind": "platform", "name": "macOS"}
+        ]
+      }
+    },
+    "harness:joplin": {
+      "probe_kind": "executable_available",
+      "executable": "joplin",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:jumpserver": {
+      "unsupported_reason": {
+        "code": "authenticated-remote-service",
+        "message": "The only backend requires an authenticated JumpServer API, which audit probes prohibit.",
+        "requirements": [
+          {"kind": "service", "name": "JumpServer API"},
+          {"kind": "environment", "name": "JUMPSERVER_TOKEN"},
+          {"kind": "network", "name": "remote HTTPS"}
+        ]
+      }
+    },
+    "harness:kdenlive": {
+      "probe_kind": "executable_available",
+      "executable": "melt",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:krita": {
+      "probe_kind": "executable_available",
+      "executable": "krita",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:libreoffice": {
+      "probe_kind": "executable_available",
+      "executable": "libreoffice",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:live2d": {
+      "unsupported_reason": {
+        "code": "no-external-backend",
+        "message": "The harness is an in-process Live2D file-format tool with no standalone backend executable to probe.",
+        "requirements": [
+          {"kind": "path", "name": "Live2D model files"}
+        ]
+      }
+    },
+    "harness:lldb": {
+      "probe_kind": "executable_available",
+      "executable": "lldb",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:macrocli": {
+      "unsupported_reason": {
+        "code": "interactive-application",
+        "message": "The backend controls desktop input through platform-specific accessibility APIs, which a safe audit cannot exercise.",
+        "requirements": [
+          {"kind": "application", "name": "desktop session"},
+          {"kind": "platform", "name": "accessibility automation"}
+        ]
+      }
+    },
+    "harness:mailchimp": {
+      "unsupported_reason": {
+        "code": "authenticated-remote-service",
+        "message": "The only backend requires authenticated Mailchimp API access, which audit probes prohibit.",
+        "requirements": [
+          {"kind": "service", "name": "Mailchimp API"},
+          {"kind": "environment", "name": "MAILCHIMP_API_KEY"},
+          {"kind": "network", "name": "remote HTTPS"}
+        ]
+      }
+    },
+    "harness:mermaid": {
+      "unsupported_reason": {
+        "code": "remote-network-service",
+        "message": "The configured renderer is a remote Mermaid service, and audit probes never open network connections.",
+        "requirements": [
+          {"kind": "service", "name": "Mermaid renderer"},
+          {"kind": "network", "name": "remote HTTPS"}
+        ]
+      }
+    },
+    "harness:minimax": {
+      "unsupported_reason": {
+        "code": "authenticated-remote-service",
+        "message": "The only backend requires authenticated MiniMax API access, which audit probes prohibit.",
+        "requirements": [
+          {"kind": "service", "name": "MiniMax API"},
+          {"kind": "environment", "name": "MINIMAX_API_KEY"},
+          {"kind": "network", "name": "remote HTTPS"}
+        ]
+      }
+    },
+    "harness:mubu": {
+      "unsupported_reason": {
+        "code": "authenticated-remote-service",
+        "message": "The backend depends on an authenticated browser session for Mubu, which a safe audit cannot access.",
+        "requirements": [
+          {"kind": "application", "name": "authenticated browser session"},
+          {"kind": "service", "name": "Mubu web application"},
+          {"kind": "network", "name": "remote HTTPS"}
+        ]
+      }
+    },
+    "harness:musescore": {
+      "probe_kind": "executable_available",
+      "executable": "mscore",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:n8n": {
+      "unsupported_reason": {
+        "code": "local-network-service",
+        "message": "Availability requires contacting an n8n HTTP service, and audit probes never open network connections.",
+        "requirements": [
+          {"kind": "service", "name": "n8n API"},
+          {"kind": "network", "name": "HTTP service"}
+        ]
+      }
+    },
+    "harness:notebooklm": {
+      "probe_kind": "executable_available",
+      "executable": "notebooklm",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:novita": {
+      "unsupported_reason": {
+        "code": "authenticated-remote-service",
+        "message": "The only backend requires authenticated Novita API access, which audit probes prohibit.",
+        "requirements": [
+          {"kind": "service", "name": "Novita API"},
+          {"kind": "environment", "name": "NOVITA_API_KEY"},
+          {"kind": "network", "name": "remote HTTPS"}
+        ]
+      }
+    },
+    "harness:nsight-graphics": {
+      "probe_kind": "executable_available",
+      "executable": "ngfx",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:nslogger": {
+      "unsupported_reason": {
+        "code": "no-external-backend",
+        "message": "File analysis is implemented in process, while live availability would require opening a listener socket that audit policy prohibits.",
+        "requirements": [
+          {"kind": "path", "name": "NSLogger data file"},
+          {"kind": "network", "name": "live listener socket"}
+        ]
+      }
+    },
+    "harness:obs-studio": {
+      "unsupported_reason": {
+        "code": "local-network-service",
+        "message": "Availability requires a running OBS Studio WebSocket service, and audit probes never open network connections.",
+        "requirements": [
+          {"kind": "application", "name": "OBS Studio"},
+          {"kind": "service", "name": "OBS WebSocket"},
+          {"kind": "network", "name": "local WebSocket"}
+        ]
+      }
+    },
+    "harness:obsidian": {
+      "unsupported_reason": {
+        "code": "local-network-service",
+        "message": "Availability requires the Obsidian Local REST API, and audit probes never open network connections.",
+        "requirements": [
+          {"kind": "application", "name": "Obsidian"},
+          {"kind": "service", "name": "Obsidian Local REST API"},
+          {"kind": "network", "name": "local HTTPS"}
+        ]
+      }
+    },
+    "harness:ollama": {
+      "probe_kind": "executable_available",
+      "executable": "ollama",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:openrefine": {
+      "unsupported_reason": {
+        "code": "local-network-service",
+        "message": "Availability requires a running OpenRefine HTTP server, and audit probes never open network connections.",
+        "requirements": [
+          {"kind": "application", "name": "OpenRefine"},
+          {"kind": "service", "name": "OpenRefine HTTP API"},
+          {"kind": "network", "name": "local HTTP"}
+        ]
+      }
+    },
+    "harness:openscreen": {
+      "probe_kind": "executable_available",
+      "executable": "ffmpeg",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:pm2": {
+      "probe_kind": "executable_available",
+      "executable": "pm2",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:quietshrink": {
+      "probe_kind": "executable_available",
+      "executable": "ffmpeg",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:rekordbox": {
+      "unsupported_reason": {
+        "code": "no-external-backend",
+        "message": "Library access uses an in-process Python package and local encrypted database, and audit policy prohibits target-package imports.",
+        "requirements": [
+          {"kind": "python-package", "name": "pyrekordbox"},
+          {"kind": "path", "name": "Rekordbox master.db"}
+        ]
+      }
+    },
+    "harness:renderdoc": {
+      "unsupported_reason": {
+        "code": "no-external-backend",
+        "message": "Capture analysis uses the in-process RenderDoc Python binding, and audit policy prohibits importing target packages.",
+        "requirements": [
+          {"kind": "python-package", "name": "renderdoc"},
+          {"kind": "path", "name": "RenderDoc capture file"}
+        ]
+      }
+    },
+    "harness:rms": {
+      "unsupported_reason": {
+        "code": "authenticated-remote-service",
+        "message": "The only backend requires authenticated Teltonika RMS API access, which audit probes prohibit.",
+        "requirements": [
+          {"kind": "service", "name": "Teltonika RMS API"},
+          {"kind": "environment", "name": "RMS_API_TOKEN"},
+          {"kind": "network", "name": "remote HTTPS"}
+        ]
+      }
+    },
+    "harness:safari": {
+      "unsupported_reason": {
+        "code": "interactive-application",
+        "message": "The backend requires Safari plus an npm-hosted MCP server, and a safe audit cannot contact npm or control the application.",
+        "requirements": [
+          {"kind": "application", "name": "Safari"},
+          {"kind": "executable", "name": "npx"},
+          {"kind": "network", "name": "npm registry and browser access"},
+          {"kind": "platform", "name": "macOS"}
+        ]
+      }
+    },
+    "harness:sbox": {
+      "probe_kind": "executable_available",
+      "executable": "sbox-dev",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:seaclip": {
+      "unsupported_reason": {
+        "code": "local-network-service",
+        "message": "Backend health requires the SeaClip HTTP service, and audit probes never open network connections.",
+        "requirements": [
+          {"kind": "service", "name": "SeaClip API"},
+          {"kind": "environment", "name": "SEACLIP_URL"},
+          {"kind": "network", "name": "local HTTP port 5200"}
+        ]
+      }
+    },
+    "harness:shotcut": {
+      "probe_kind": "executable_available",
+      "executable": "melt",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:siyuan": {
+      "unsupported_reason": {
+        "code": "local-network-service",
+        "message": "Availability requires the SiYuan local HTTP API, and audit probes never open network connections.",
+        "requirements": [
+          {"kind": "application", "name": "SiYuan"},
+          {"kind": "service", "name": "SiYuan HTTP API"},
+          {"kind": "network", "name": "local HTTP"}
+        ]
+      }
+    },
+    "harness:slay_the_spire_ii": {
+      "unsupported_reason": {
+        "code": "local-network-service",
+        "message": "Availability requires the running game bridge HTTP API, and audit probes never open network connections.",
+        "requirements": [
+          {"kind": "application", "name": "Slay the Spire II"},
+          {"kind": "service", "name": "game bridge API"},
+          {"kind": "network", "name": "local HTTP port 15526"}
+        ]
+      }
+    },
+    "harness:tigris": {
+      "probe_kind": "executable_available",
+      "executable": "tigris",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:unrealinsights": {
+      "probe_kind": "executable_available",
+      "executable": "UnrealInsights.exe",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:videocaptioner": {
+      "probe_kind": "executable_available",
+      "executable": "videocaptioner",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    },
+    "harness:wavetone": {
+      "unsupported_reason": {
+        "code": "platform-specific-installation",
+        "message": "WaveTone is a Windows GUI bundle located by explicit path and has no safe cross-platform command-line availability signal.",
+        "requirements": [
+          {"kind": "application", "name": "WaveTone 2.61"},
+          {"kind": "environment", "name": "WAVETONE_EXE"},
+          {"kind": "platform", "name": "Windows"}
+        ]
+      }
+    },
+    "harness:web-yu-pri": {
+      "unsupported_reason": {
+        "code": "authenticated-remote-service",
+        "message": "The backend automates an authenticated Japan Post browser session, which a safe audit cannot access or control.",
+        "requirements": [
+          {"kind": "application", "name": "authenticated browser session"},
+          {"kind": "service", "name": "Japan Post Web Yu-pri"},
+          {"kind": "network", "name": "remote HTTPS"}
+        ]
+      }
+    },
+    "harness:wiremock": {
+      "unsupported_reason": {
+        "code": "local-network-service",
+        "message": "Availability requires a WireMock HTTP admin service, and audit probes never open network connections.",
+        "requirements": [
+          {"kind": "service", "name": "WireMock Admin API"},
+          {"kind": "network", "name": "local HTTP"}
+        ]
+      }
+    },
+    "harness:zoom": {
+      "unsupported_reason": {
+        "code": "authenticated-remote-service",
+        "message": "The only backend requires authenticated Zoom API access, which audit probes prohibit.",
+        "requirements": [
+          {"kind": "service", "name": "Zoom API"},
+          {"kind": "path", "name": "Zoom OAuth token file"},
+          {"kind": "network", "name": "remote HTTPS"}
+        ]
+      }
+    },
+    "harness:zotero": {
+      "probe_kind": "executable_available",
+      "executable": "zotero",
+      "read_only": true,
+      "timeout_seconds": 5,
+      "max_output_bytes": 8192,
+      "redact_output": true
+    }
+  },
   "provider_extensions": {
     "figma": [
       "disable-model-invocation"

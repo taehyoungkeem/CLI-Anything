@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import ast
-import json
 import os
 import re
 import sys
@@ -20,6 +19,13 @@ from auditlib.build_backend import (
     validate_build_backend_purge_platform,
     validate_build_backend_wheelhouse,
     verify_installed_build_backend,
+)
+from auditlib.backend_policy import (
+    BackendProbeDefinition,
+    BackendProbePolicyError,
+    UnsupportedBackendDefinition,
+    backend_definition_for,
+    load_policy_document,
 )
 from auditlib.discovery import (
     HarnessAsset,
@@ -221,12 +227,9 @@ def _same_output_destination(json_out: Path, markdown_out: Path) -> bool:
 
 def _load_policy(path: Path) -> Mapping[str, object]:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        raise RuntimeError(f"cannot load audit policy {path}: {error}") from error
-    if not isinstance(payload, dict):
-        raise RuntimeError(f"audit policy must contain an object: {path}")
-    return payload
+        return load_policy_document(path)
+    except BackendProbePolicyError as error:
+        raise RuntimeError(str(error)) from error
 
 
 def _policy_timeout(policy: Mapping[str, object]) -> float:
@@ -860,7 +863,18 @@ def _backend_checks(
         package_root = Path(asset.path) / "cli_anything"
         source_files = sorted(package_root.rglob("*.py"))
         unsafe = _unsafe_source_action(source_files, unsafe_actions)
-        probe, probe_error = _declared_backend_probe(asset, policy)
+        definition: BackendProbeDefinition | UnsupportedBackendDefinition | None
+        probe_error: str | None = None
+        try:
+            definition = backend_definition_for(policy, asset.asset_id)
+        except BackendProbePolicyError as error:
+            definition = None
+            probe_error = str(error)
+        probe = (
+            definition.to_probe_spec()
+            if isinstance(definition, BackendProbeDefinition)
+            else None
+        )
         context = UNISOLATED_CONTEXT if allow_unisolated else BLOCKED_CONTEXT
         secret_values = (
             secret_environment_values(
@@ -884,6 +898,7 @@ def _backend_checks(
                     command=probe.argv if probe is not None else (),
                     secret_values=secret_values,
                     execution_context=context,
+                    tier=3,
                 )
             )
             checks.append(
@@ -891,10 +906,15 @@ def _backend_checks(
                     asset,
                     "backend-availability",
                     "backend",
-                    "static safety preflight refused backend execution",
+                    (
+                        definition.blocked_message
+                        if isinstance(definition, UnsupportedBackendDefinition)
+                        else "static safety preflight refused backend execution"
+                    ),
                     command=probe.argv if probe is not None else (),
                     secret_values=secret_values,
                     execution_context=context,
+                    tier=3,
                 )
             )
             continue
@@ -915,6 +935,19 @@ def _backend_checks(
                     outcome=OutcomeCategory.SUCCESS,
                 )
             )
+
+        if isinstance(definition, UnsupportedBackendDefinition):
+            checks.append(
+                _blocked(
+                    asset,
+                    "backend-availability",
+                    "backend",
+                    definition.blocked_message,
+                    execution_context=context,
+                    tier=3,
+                )
+            )
+            continue
 
         if probe is None:
             source = "\n".join(_read_text(path) for path in source_files)
@@ -937,6 +970,7 @@ def _backend_checks(
                     "backend",
                     message,
                     execution_context=context,
+                    tier=3,
                 )
             )
             continue
@@ -953,16 +987,11 @@ def _backend_checks(
             execution_policy = ExecutionPolicy.unisolated(
                 selected_asset_ids=(asset.asset_id,),
                 allowed_probes=(probe,),
-                available_applications=_availability_mapping(
-                    policy, "verified_applications"
-                ),
-                available_services=_availability_mapping(
-                    policy, "verified_services"
-                ),
             )
+        assert isinstance(definition, BackendProbeDefinition)
         result = run_checked(
             probe.argv,
-            timeout,
+            min(timeout, definition.timeout_seconds),
             environment,
             policy=execution_policy,
             probe=probe,
@@ -974,98 +1003,10 @@ def _backend_checks(
                 "backend-availability",
                 "backend",
                 result,
+                tier=3,
             )
         )
     return checks
-
-
-def _declared_backend_probe(
-    asset: HarnessAsset,
-    policy: Mapping[str, object],
-) -> tuple[ProbeSpec | None, str | None]:
-    configured = policy.get("backend_probes", {})
-    if not isinstance(configured, Mapping):
-        return None, "audit policy backend_probes must be an object"
-    raw_probe = configured.get(asset.asset_id)
-    if raw_probe is None:
-        return None, "no explicit read-only probe (ProbeSpec) is available"
-    if not isinstance(raw_probe, Mapping):
-        return None, f"backend ProbeSpec for {asset.asset_id} must be an object"
-
-    allowed_fields = {
-        "probe_id",
-        "argv",
-        "read_only",
-        "required_executables",
-        "required_environment",
-        "required_applications",
-        "required_services",
-        "secret_environment",
-    }
-    unsupported_fields = sorted(
-        str(field) for field in raw_probe if field not in allowed_fields
-    )
-    if unsupported_fields:
-        return (
-            None,
-            f"backend ProbeSpec {asset.asset_id} has unsupported fields: "
-            + ", ".join(unsupported_fields),
-        )
-
-    probe_id = raw_probe.get("probe_id")
-    argv = _string_sequence(raw_probe.get("argv"))
-    read_only = raw_probe.get("read_only")
-    if not isinstance(probe_id, str) or not probe_id:
-        return None, f"backend ProbeSpec for {asset.asset_id} has no probe_id"
-    if not argv:
-        return None, f"backend ProbeSpec for {asset.asset_id} has no exact argv"
-    if not isinstance(read_only, bool):
-        return None, f"backend ProbeSpec for {asset.asset_id} has no read_only flag"
-
-    requirement_fields: dict[str, tuple[str, ...]] = {}
-    for field in (
-        "required_executables",
-        "required_environment",
-        "required_applications",
-        "required_services",
-        "secret_environment",
-    ):
-        value = _string_sequence(raw_probe.get(field, []))
-        if value is None:
-            return None, f"backend ProbeSpec {asset.asset_id} has invalid {field}"
-        requirement_fields[field] = value
-    try:
-        probe = ProbeSpec(
-            asset_id=asset.asset_id,
-            probe_id=probe_id,
-            argv=argv,
-            read_only=read_only,
-            **requirement_fields,
-        )
-    except ValueError as error:
-        return None, f"invalid backend ProbeSpec {asset.asset_id}: {error}"
-    return probe, None
-
-
-def _string_sequence(value: object) -> tuple[str, ...] | None:
-    if not isinstance(value, list) or not all(
-        isinstance(item, str) for item in value
-    ):
-        return None
-    return tuple(value)
-
-
-def _availability_mapping(
-    policy: Mapping[str, object], key: str
-) -> dict[str, bool]:
-    configured = policy.get(key, {})
-    if not isinstance(configured, Mapping):
-        return {}
-    return {
-        str(name): value
-        for name, value in configured.items()
-        if isinstance(name, str) and isinstance(value, bool)
-    }
 
 
 def _execution_environment(
@@ -1233,6 +1174,7 @@ def _execution_check(
     profile: str,
     result: ExecutionResult,
     *,
+    tier: int | None = None,
     outcome: OutcomeCategory | None = None,
 ) -> CheckResult:
     classified_outcome = outcome or _classify_operational_outcome(
@@ -1269,7 +1211,7 @@ def _execution_check(
         message,
         command=redact_command(result.command, ()),
         execution_context=result.execution_context,
-        tier=_operational_tier(profile, check_id),
+        tier=tier if tier is not None else _operational_tier(profile, check_id),
         duration_seconds=result.duration_seconds,
         evidence_method="subprocess" if result.started else "execution-preflight",
         evidence_summary=(
@@ -1340,6 +1282,7 @@ def _blocked(
     command: Sequence[str] = (),
     secret_values: Iterable[str] = (),
     execution_context: str | None = None,
+    tier: int | None = None,
     outcome: OutcomeCategory | None = None,
 ) -> CheckResult:
     return CheckResult(
@@ -1352,7 +1295,7 @@ def _blocked(
         message,
         command=redact_command(command, secret_values),
         execution_context=execution_context,
-        tier=_operational_tier(profile, check_id),
+        tier=tier if tier is not None else _operational_tier(profile, check_id),
         duration_seconds=0.0,
         evidence_method="policy-preflight",
         evidence_summary=message,

@@ -1705,6 +1705,29 @@ python3 .github/scripts/audit_baseline.py generate \
   --output .github/scripts/audit-static-baseline.json
 ```
 
+Backend availability is a separate Tier 3 mode and always requires both an
+explicit harness selection and user-trusted unisolated execution:
+
+```bash
+python3 .github/scripts/audit_assets.py \
+  --repo-root . \
+  --codex-home /path/to/codex-home \
+  --mode backend \
+  --select harness:<software> \
+  --allow-unisolated-execution \
+  --json-out /tmp/backend-audit.json \
+  --markdown-out /tmp/backend-audit.md
+```
+
+Every repository harness has a validated policy entry. Safe executable probes
+resolve the required tool and then run fixed audit-controller Python; the audit
+does not launch the target application, never imports the harness package,
+never reads credentials, and never opens a network connection. Backends whose
+only meaningful check needs an authenticated service, local network service, or
+interactive application produce a structured `BLOCKED` result instead. Without
+`--allow-unisolated-execution`, even a selected safe probe remains `BLOCKED` and
+no process starts.
+
 ---
 
 ## 🤝 Contributing

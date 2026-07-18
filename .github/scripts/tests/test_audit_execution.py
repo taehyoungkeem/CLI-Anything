@@ -202,6 +202,17 @@ def _policy_file(tmp_path, backend_probes=None):
     return path
 
 
+def _backend_probe_entry(executable):
+    return {
+        "probe_kind": "executable_available",
+        "executable": executable,
+        "read_only": True,
+        "timeout_seconds": 2,
+        "max_output_bytes": 8 * 1024,
+        "redact_output": True,
+    }
+
+
 def test_timeout_is_reported_as_fail_not_pass(tmp_path):
     command = [sys.executable, "-c", "import time; time.sleep(1)"]
     result = _run_allowed(command, timeout=0.01)
@@ -1273,7 +1284,8 @@ def test_backend_cli_keeps_an_undeclared_probe_blocked(tmp_path):
     checks = json.loads(json_out.read_text(encoding="utf-8"))["checks"]
     backend = next(check for check in checks if check["check_id"] == "backend-availability")
     assert backend["status"] == "BLOCKED"
-    assert "read-only probe" in backend["message"]
+    assert "backend policy entry" in backend["message"]
+    assert backend["tier"] == 3
 
 
 def test_backend_cli_runs_exact_selected_read_only_probe_when_user_trusted(
@@ -1283,19 +1295,12 @@ def test_backend_cli_runs_exact_selected_read_only_probe_when_user_trusted(
     codex_home = tmp_path / "codex"
     _harness(repo_root)
     codex_home.mkdir()
-    command = [sys.executable, "-c", "print('backend-ready')"]
+    executable = Path(sys.executable).name
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent))
     policy_path = _policy_file(
         tmp_path,
         {
-            "harness:demo": {
-                "probe_id": "fixture-status",
-                "argv": command,
-                "read_only": True,
-                "required_executables": [sys.executable],
-                "required_environment": [],
-                "required_applications": [],
-                "required_services": [],
-            }
+            "harness:demo": _backend_probe_entry(executable),
         },
     )
     monkeypatch.setattr(audit_assets, "POLICY_PATH", policy_path)
@@ -1320,9 +1325,9 @@ def test_backend_cli_runs_exact_selected_read_only_probe_when_user_trusted(
     checks = json.loads(json_out.read_text(encoding="utf-8"))["checks"]
     backend = next(check for check in checks if check["check_id"] == "backend-availability")
     assert backend["status"] == "PASS"
-    assert backend["command"] == command
+    assert backend["command"][:3] == [sys.executable, "-I", "-c"]
     assert backend["execution_context"] == "unisolated/user-trusted"
-    assert "backend-ready" in backend["message"]
+    assert "audit backend executable prerequisite available" in backend["message"]
     assert backend["tier"] == 3
     assert backend["duration_seconds"] >= 0
 
@@ -1334,22 +1339,12 @@ def test_declared_backend_probe_stays_blocked_without_execution_opt_in(
     codex_home = tmp_path / "codex"
     _harness(repo_root)
     codex_home.mkdir()
-    marker = tmp_path / "backend-probe-ran"
-    command = [
-        sys.executable,
-        "-c",
-        "from pathlib import Path; import sys; Path(sys.argv[1]).touch()",
-        str(marker),
-    ]
+    executable = Path(sys.executable).name
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent))
     policy_path = _policy_file(
         tmp_path,
         {
-            "harness:demo": {
-                "probe_id": "fixture-status",
-                "argv": command,
-                "read_only": True,
-                "required_executables": [sys.executable],
-            }
+            "harness:demo": _backend_probe_entry(executable),
         },
     )
     monkeypatch.setattr(audit_assets, "POLICY_PATH", policy_path)
@@ -1369,7 +1364,8 @@ def test_declared_backend_probe_stays_blocked_without_execution_opt_in(
     backend = next(check for check in checks if check["check_id"] == "backend-availability")
     assert backend["status"] == "BLOCKED"
     assert backend["execution_context"] == "blocked/no-verified-sandbox"
-    assert not marker.exists()
+    assert backend["command"][:3] == [sys.executable, "-I", "-c"]
+    assert backend["tier"] == 3
 
 
 def test_backend_probe_missing_structured_requirements_is_blocked(tmp_path):
@@ -1529,18 +1525,12 @@ def test_backend_cli_blocks_unsafe_click_action_declarations(tmp_path):
     assert "unsafe action publish" in safety["message"]
 
 
-def test_backend_early_block_redacts_probe_secret_from_both_reports(
+def test_backend_policy_rejects_secret_bearing_argv_without_reporting_it(
     tmp_path, monkeypatch
 ):
     repo_root = tmp_path / "repo"
     codex_home = tmp_path / "codex"
-    harness = _harness(repo_root)
-    source = harness / "cli_anything" / "demo" / "demo_cli.py"
-    source.write_text(
-        source.read_text(encoding="utf-8")
-        + "\n@cli.command('publish')\ndef release():\n    return None\n",
-        encoding="utf-8",
-    )
+    _harness(repo_root)
     codex_home.mkdir()
     secret = "early-block-token-value"
     monkeypatch.setenv("AUDIT_TOKEN", secret)
@@ -1581,22 +1571,21 @@ def test_backend_early_block_redacts_probe_secret_from_both_reports(
     markdown_report = markdown_out.read_text(encoding="utf-8")
     assert secret not in json_report
     assert secret not in markdown_report
-    assert "[REDACTED]" in json_report
-    assert "[REDACTED]" in markdown_report
+    checks = json.loads(json_report)["checks"]
+    backend = next(
+        check for check in checks if check["check_id"] == "backend-availability"
+    )
+    assert backend["status"] == "BLOCKED"
+    assert backend["command"] == []
+    assert "unsupported fields" in backend["message"]
 
 
-def test_backend_early_block_redacts_explicit_arbitrary_secret_from_reports(
+def test_backend_policy_rejects_explicit_secret_fields_without_reporting_values(
     tmp_path, monkeypatch
 ):
     repo_root = tmp_path / "repo"
     codex_home = tmp_path / "codex"
-    harness = _harness(repo_root)
-    source = harness / "cli_anything" / "demo" / "demo_cli.py"
-    source.write_text(
-        source.read_text(encoding="utf-8")
-        + "\n@cli.command('publish')\ndef release():\n    return None\n",
-        encoding="utf-8",
-    )
+    _harness(repo_root)
     codex_home.mkdir()
     secret = "arbitrary-early-block-value"
     monkeypatch.setenv("OPAQUE_HANDLE", secret)
@@ -1628,8 +1617,13 @@ def test_backend_early_block_redacts_explicit_arbitrary_secret_from_reports(
     markdown_report = markdown_out.read_text(encoding="utf-8")
     assert secret not in json_report
     assert secret not in markdown_report
-    assert "[REDACTED]" in json_report
-    assert "[REDACTED]" in markdown_report
+    checks = json.loads(json_report)["checks"]
+    backend = next(
+        check for check in checks if check["check_id"] == "backend-availability"
+    )
+    assert backend["status"] == "BLOCKED"
+    assert backend["command"] == []
+    assert "unsupported fields" in backend["message"]
 
 
 @pytest.mark.parametrize(
@@ -1640,14 +1634,14 @@ def test_backend_early_block_redacts_explicit_arbitrary_secret_from_reports(
                 "required_environment": ["OPAQUE_HANDLE"],
                 "secret_environment": "OPAQUE_HANDLE",
             },
-            "invalid secret_environment",
+            "unsupported fields",
         ),
         (
             {
                 "required_environment": [],
                 "secret_environment": ["OPAQUE_HANDLE"],
             },
-            "required_environment",
+            "unsupported fields",
         ),
         (
             {
