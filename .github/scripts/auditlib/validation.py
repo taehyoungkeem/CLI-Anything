@@ -28,6 +28,7 @@ from .discovery import (
     _harness_setup_metadata,
     _read_regular_bytes_no_follow,
     _regular_files_no_follow,
+    _symlink_paths_no_follow,
     read_python_source_no_follow,
 )
 from .models import Asset, CheckResult, Severity, Status
@@ -51,6 +52,45 @@ PROJECT_BEHAVIOR_PATTERN = re.compile(
     r"(load|save|open|read|write|persist|create)"
 )
 HARNESS_PROFILE = "cli-anything-harness"
+SKILL_TIER1_CHECK_MATRIX = (
+    ("skill-frontmatter", "agent-skills-standard", True),
+    ("skill-runtime", None, True),
+    ("skill-name", "agent-skills-standard", True),
+    ("skill-trigger", "agent-skills-standard", False),
+    ("skill-length", "agent-skills-standard", False),
+    ("progressive-disclosure", "agent-skills-standard", False),
+    ("skill-references", "agent-skills-standard", True),
+    ("skill-helper-syntax", "openai-codex", True),
+    ("openai-agent-config", "openai-codex", True),
+    ("openai-quick-validator-availability", "openai-codex", True),
+    ("openai-quick-validator-result", "openai-codex", True),
+)
+HARNESS_TIER1_CHECK_MATRIX = (
+    "harness-structure",
+    "harness-python-syntax",
+    "pep420-namespace",
+    "python-floor",
+    "entry-point",
+    "dependency-metadata",
+    "skill-mirror",
+    "click-groups",
+    "project-behavior",
+    "session-behavior",
+    "render-export-behavior",
+    "render-backend",
+    "render-output-test",
+    "json-output",
+    "default-repl",
+    "session-locking",
+    "installed-resolver",
+    "backend-documentation",
+    "security-unsafe-xml",
+    "security-shell-execution",
+    "security-path-traversal",
+    "security-bare-exception",
+    "security-hardcoded-secret",
+    "security-unsafe-tempfile",
+)
 EDITOR_EXPORT_TERMS = frozenset(
     "artifact audio canvas document frame image media mesh model preview scene "
     "texture video".split()
@@ -209,10 +249,70 @@ def validate_inventory(
     ]
 
 
+def _current_symlink_paths(asset: SkillAsset | HarnessAsset) -> tuple[str, ...]:
+    """Merge discovery evidence with a fresh metadata-only no-follow scan."""
+    evidence = set(asset.symlink_paths)
+    if asset.is_symlink or asset.broken_symlink:
+        evidence.add(".")
+    evidence.update(_symlink_paths_no_follow(Path(asset.path)))
+    return tuple(sorted(evidence))
+
+
+def _bounded_symlink_evidence(paths: tuple[str, ...]) -> str:
+    evidence = ", ".join(paths[:10])
+    if len(paths) > 10:
+        evidence += f", … and {len(paths) - 10} more"
+    return evidence
+
+
+def _blocked_skill_tier1_results(
+    asset: SkillAsset, symlink_paths: tuple[str, ...]
+) -> list[CheckResult]:
+    message = (
+        "Tier 1 blocked: asset contains symbolic link(s): "
+        + _bounded_symlink_evidence(symlink_paths)
+    )
+    return [
+        _result(
+            asset,
+            check_id=check_id,
+            profile=asset.required_profile if profile is None else profile,
+            status=Status.BLOCKED,
+            severity=Severity.WARNING,
+            required=required,
+            message=message,
+        )
+        for check_id, profile, required in SKILL_TIER1_CHECK_MATRIX
+    ]
+
+
+def _blocked_harness_tier1_results(
+    asset: HarnessAsset, symlink_paths: tuple[str, ...]
+) -> list[CheckResult]:
+    message = (
+        "Tier 1 blocked: asset contains symbolic link(s): "
+        + _bounded_symlink_evidence(symlink_paths)
+    )
+    return [
+        _harness_result(
+            asset,
+            check_id,
+            Status.BLOCKED,
+            Severity.WARNING,
+            True,
+            message,
+        )
+        for check_id in HARNESS_TIER1_CHECK_MATRIX
+    ]
+
+
 def validate_skill(
     asset: SkillAsset, policy: Mapping[str, Any]
 ) -> list[CheckResult]:
     """Validate one skill against portable and owning-runtime profiles."""
+    symlink_paths = _current_symlink_paths(asset)
+    if symlink_paths:
+        return _blocked_skill_tier1_results(asset, symlink_paths)
     skill_file = Path(asset.path) / "SKILL.md"
     text, frontmatter, load_errors = _load_skill_frontmatter(skill_file)
     expected_name = _expected_skill_name(asset)
@@ -364,6 +464,8 @@ def validate_skill(
 
 def infer_harness_capabilities(asset: HarnessAsset) -> frozenset[str]:
     """Infer declared harness capabilities from Click syntax and documentation."""
+    if _current_symlink_paths(asset):
+        return frozenset()
     package_root = _harness_package_root(asset)
     if package_root is None:
         return frozenset()
@@ -439,6 +541,9 @@ def validate_harness(
     asset: HarnessAsset, capabilities: Iterable[str] | Mapping[str, bool]
 ) -> list[CheckResult]:
     """Validate portable invariants and only the capabilities a harness declares."""
+    symlink_paths = _current_symlink_paths(asset)
+    if symlink_paths:
+        return _blocked_harness_tier1_results(asset, symlink_paths)
     declared = _normalise_capabilities(capabilities)
     harness_root = Path(asset.path)
     package_root = _harness_package_root(asset)
@@ -2855,19 +2960,80 @@ def _python_310_is_effective_minimum(specifier: str | None) -> bool:
     target = Version("3.10")
     if not declared.contains(target, prereleases=True):
         return False
+    if _targets_python_310_prerelease_floor(declared, target):
+        return False
+    return not any(
+        declared.contains(candidate, prereleases=False)
+        for candidate in _stable_release_boundary_probes(declared, target)
+    )
 
+
+def _targets_python_310_prerelease_floor(
+    declared: SpecifierSet, target: Version
+) -> bool:
+    """Reject a 3.10 prerelease lower bound as an effective stable floor."""
     for clause in declared:
-        operator = clause.operator
-        version_text = clause.version
-        if operator == "==" and version_text.endswith(".*"):
-            version_text = version_text[:-2]
+        if clause.operator not in {">", ">=", "~="}:
+            continue
         try:
-            lower = Version(version_text)
+            boundary = Version(clause.version.removesuffix(".*"))
         except InvalidVersion:
             continue
-        if operator in {">=", "~=", "==", "==="} and lower >= target:
+        if (
+            boundary < target
+            and boundary.release[:2] == target.release[:2]
+            and (boundary.is_prerelease or boundary.is_devrelease)
+        ):
             return True
     return False
+
+
+def _stable_release_boundary_probes(
+    declared: SpecifierSet, target: Version
+) -> tuple[Version, ...]:
+    """Build finite witnesses for every stable release interval below 3.10.
+
+    PEP 440 conjunctions partition release versions only at their finite clause
+    boundaries.  Probing each boundary, its adjacent micro/minor releases, and
+    the historical Python minor lines therefore detects an admitted stable
+    version without guessing from a single lower-bound clause.
+    """
+    releases: set[tuple[int, int, int]] = {
+        (major, 0, micro)
+        for major in range(3)
+        for micro in (0, 1)
+    }
+    releases.update(
+        (3, minor, micro) for minor in range(10) for micro in (0, 1)
+    )
+
+    def add_neighbors(release: tuple[int, ...]) -> None:
+        padded = (*release, 0, 0)[:3]
+        major, minor, micro = padded
+        releases.add((major, minor, micro))
+        releases.add((major, minor, micro + 1))
+        if micro:
+            releases.add((major, minor, micro - 1))
+        releases.add((major, minor + 1, 0))
+        if minor:
+            releases.add((major, minor - 1, 0))
+        releases.add((major + 1, 0, 0))
+        if major:
+            releases.add((major - 1, 0, 0))
+
+    for clause in declared:
+        version_text = clause.version.removesuffix(".*")
+        try:
+            boundary = Version(version_text)
+        except InvalidVersion:
+            continue
+        add_neighbors(boundary.release)
+
+    candidates = {
+        Version(f"{major}.{minor}.{micro}")
+        for major, minor, micro in releases
+    }
+    return tuple(sorted(candidate for candidate in candidates if candidate < target))
 
 
 def _capability_behavior_result(

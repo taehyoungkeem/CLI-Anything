@@ -111,6 +111,202 @@ def _harness(
     return asset, package
 
 
+def _forbid_tier1_asset_access(monkeypatch, *guarded_paths: Path):
+    attempts: list[str] = []
+
+    guarded = tuple(
+        Path(path).absolute().as_posix().rstrip("/") for path in guarded_paths
+    )
+
+    def is_guarded(path) -> bool:
+        try:
+            candidate = Path(path).absolute().as_posix().rstrip("/")
+        except (TypeError, ValueError):
+            return False
+        return any(
+            candidate == root or candidate.startswith(root + "/") for root in guarded
+        )
+
+    def guarded_method(label, original):
+        def call(path, *args, **kwargs):
+            if is_guarded(path):
+                attempts.append(label)
+                raise AssertionError(f"Tier 1 touched symlinked asset via {label}")
+            return original(path, *args, **kwargs)
+
+        return call
+
+    for method_name in (
+        "exists",
+        "glob",
+        "is_dir",
+        "is_file",
+        "open",
+        "read_bytes",
+        "read_text",
+        "rglob",
+    ):
+        original = getattr(Path, method_name)
+        monkeypatch.setattr(
+            Path,
+            method_name,
+            guarded_method(f"Path.{method_name}", original),
+        )
+
+    def forbidden(label):
+        def fail(*_args, **_kwargs):
+            attempts.append(label)
+            raise AssertionError(f"Tier 1 touched symlinked asset via {label}")
+
+        return fail
+
+    for helper_name in (
+        "_harness_setup_metadata",
+        "_load_openai_quick_validator",
+        "_load_skill_frontmatter",
+        "_read_regular_bytes_no_follow",
+        "_read_text",
+        "read_python_source_no_follow",
+    ):
+        monkeypatch.setattr(validation, helper_name, forbidden(helper_name))
+    original_os_open = validation.os.open
+    monkeypatch.setattr(
+        validation.os,
+        "open",
+        guarded_method("os.open", original_os_open),
+    )
+    monkeypatch.setattr(validation.subprocess, "run", forbidden("subprocess.run"))
+    return attempts
+
+
+def _assert_fail_closed_matrix(results, expected_check_ids):
+    assert [result.check_id for result in results] == expected_check_ids
+    assert {result.tier for result in results} == {1}
+    assert {result.status for result in results} == {Status.BLOCKED}
+
+
+def test_skill_tier1_fresh_nested_symlinks_block_every_check_without_asset_access(
+    tmp_path, monkeypatch
+):
+    asset = _skill(
+        tmp_path,
+        "name: fixture-skill\n"
+        "description: Use when testing symlink fail-closed behavior.\n",
+        owner="personal",
+        required_profile="openai-codex",
+    )
+    expected_check_ids = [
+        result.check_id for result in validate_skill(asset, POLICY)
+    ]
+    outside = tmp_path / "outside.py"
+    _write(outside, "VALUE = 'first'\n")
+    scripts = Path(asset.path) / "scripts"
+    scripts.mkdir()
+    for index in range(12):
+        (scripts / f"outside-{index:02d}.py").symlink_to(outside)
+    assert asset.symlink_paths == ()
+
+    attempts = _forbid_tier1_asset_access(
+        monkeypatch, Path(asset.path), outside
+    )
+    first = validate_skill(asset, POLICY)
+    with open(outside, "w", encoding="utf-8") as stream:
+        stream.write("VALUE = 'changed'\n")
+    second = validate_skill(asset, POLICY)
+
+    _assert_fail_closed_matrix(first, expected_check_ids)
+    assert second == first
+    assert attempts == []
+    assert "scripts/outside-00.py" in first[0].message
+    assert "scripts/outside-09.py" in first[0].message
+    assert "scripts/outside-10.py" not in first[0].message
+    assert "2 more" in first[0].message
+
+
+def test_skill_tier1_root_symlink_is_never_followed(tmp_path, monkeypatch):
+    asset = _skill(
+        tmp_path,
+        "name: fixture-skill\n"
+        "description: Use when testing root symlink behavior.\n",
+        owner="personal",
+        required_profile="openai-codex",
+    )
+    expected_check_ids = [
+        result.check_id for result in validate_skill(asset, POLICY)
+    ]
+    skill_root = Path(asset.path)
+    outside = tmp_path / "outside-skill"
+    skill_root.rename(outside)
+    skill_root.symlink_to(outside, target_is_directory=True)
+    assert asset.symlink_paths == ()
+
+    attempts = _forbid_tier1_asset_access(
+        monkeypatch, Path(asset.path), outside
+    )
+    first = validate_skill(asset, POLICY)
+    with open(outside / "SKILL.md", "w", encoding="utf-8") as stream:
+        stream.write("outside content changed\n")
+    second = validate_skill(asset, POLICY)
+
+    _assert_fail_closed_matrix(first, expected_check_ids)
+    assert second == first
+    assert attempts == []
+    assert "symbolic link(s): ." in first[0].message
+
+
+def test_harness_tier1_fresh_nested_symlink_blocks_inference_and_full_matrix(
+    tmp_path, monkeypatch
+):
+    asset, package = _harness(tmp_path, VALID_CLI, readme=VALID_README)
+    capabilities = infer_harness_capabilities(asset)
+    expected_check_ids = [
+        result.check_id for result in validate_harness(asset, capabilities)
+    ]
+    outside = tmp_path / "outside.py"
+    _write(outside, "VALUE = 'first'\n")
+    (package / "outside.py").symlink_to(outside)
+    assert asset.symlink_paths == ()
+
+    attempts = _forbid_tier1_asset_access(
+        monkeypatch, Path(asset.path), outside
+    )
+    inferred = infer_harness_capabilities(asset)
+    first = validate_harness(asset, capabilities)
+    with open(outside, "w", encoding="utf-8") as stream:
+        stream.write("VALUE = 'changed'\n")
+    second = validate_harness(asset, capabilities)
+
+    assert inferred == frozenset()
+    _assert_fail_closed_matrix(first, expected_check_ids)
+    assert second == first
+    assert attempts == []
+    assert "cli_anything/demo/outside.py" in first[0].message
+
+
+def test_harness_tier1_root_symlink_is_never_followed(tmp_path, monkeypatch):
+    asset, _ = _harness(tmp_path, VALID_CLI, readme=VALID_README)
+    capabilities = infer_harness_capabilities(asset)
+    expected_check_ids = [
+        result.check_id for result in validate_harness(asset, capabilities)
+    ]
+    harness_root = Path(asset.path)
+    outside = tmp_path / "outside-harness"
+    harness_root.rename(outside)
+    harness_root.symlink_to(outside, target_is_directory=True)
+    assert asset.symlink_paths == ()
+
+    attempts = _forbid_tier1_asset_access(
+        monkeypatch, Path(asset.path), outside
+    )
+    first = validate_harness(asset, capabilities)
+    second = validate_harness(asset, capabilities)
+
+    _assert_fail_closed_matrix(first, expected_check_ids)
+    assert second == first
+    assert attempts == []
+    assert "symbolic link(s): ." in first[0].message
+
+
 def _repository_harness(harness_root: Path) -> HarnessAsset:
     package_name = harness_root.parent.name
     return HarnessAsset(
@@ -811,7 +1007,15 @@ def test_python_310_rejects_an_older_declared_floor(tmp_path):
 
 @pytest.mark.parametrize(
     "python_requires",
-    [">=3.10", ">=3.10,<4", "~=3.10", ">=3.10.0,!=3.11.*"],
+    [
+        ">=3.10",
+        ">=3.10.0",
+        ">=3.10,<4",
+        "~=3.10",
+        "==3.10.*",
+        "===3.10",
+        ">=3.10.0,!=3.11.*",
+    ],
 )
 def test_python_floor_accepts_effective_310_minimum(tmp_path, python_requires):
     asset, _ = _harness(
@@ -831,7 +1035,7 @@ def test_python_floor_accepts_effective_310_minimum(tmp_path, python_requires):
 
 @pytest.mark.parametrize(
     "python_requires",
-    [">=3.8", ">3.9", ">=3.10rc1", ">=3.11"],
+    [">=3.8", ">3.9", ">=3.10rc1", ">=3.10.1", ">=3.11"],
 )
 def test_python_floor_rejects_non_310_effective_minimum(tmp_path, python_requires):
     asset, _ = _harness(
@@ -845,6 +1049,52 @@ def test_python_floor_rejects_non_310_effective_minimum(tmp_path, python_require
         validate_harness(asset, infer_harness_capabilities(asset)),
         "python-floor",
     )
+
+    assert result.status is Status.FAIL
+
+
+@pytest.mark.parametrize(
+    "python_requires",
+    [
+        ">=3.8,!=3.8.*,!=3.9.*",
+        ">=3.8,!=3.8.*,!=3.9.*,<4",
+        ">3.9,!=3.9.*",
+    ],
+)
+def test_python_floor_accepts_semantically_equivalent_310_conjunctions(
+    tmp_path, python_requires
+):
+    asset, _ = _harness(
+        tmp_path,
+        VALID_CLI,
+        readme=VALID_README,
+        python_requires=python_requires,
+    )
+
+    result = _check(validate_harness(asset, ()), "python-floor")
+
+    assert result.status is Status.PASS
+
+
+@pytest.mark.parametrize(
+    "python_requires",
+    [
+        ">=3.8,!=3.8.*,!=3.9",
+        ">=3.8,!=3.8.*,!=3.9.0",
+        ">=3.8,!=3.8.*,!=3.9.1",
+    ],
+)
+def test_python_floor_rejects_conjunctions_admitting_a_lower_stable_version(
+    tmp_path, python_requires
+):
+    asset, _ = _harness(
+        tmp_path,
+        VALID_CLI,
+        readme=VALID_README,
+        python_requires=python_requires,
+    )
+
+    result = _check(validate_harness(asset, ()), "python-floor")
 
     assert result.status is Status.FAIL
 

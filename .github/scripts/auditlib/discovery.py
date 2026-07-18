@@ -166,9 +166,27 @@ def _legacy_harness_source_root(path: str) -> str:
     return str(harness_path.parent)
 
 
+def _symlink_parent(path: Path) -> Path | None:
+    """Return the nearest symlinked parent without resolving any component."""
+    absolute = Path(os.path.abspath(os.fspath(path)))
+    for parent in absolute.parents:
+        if parent == parent.parent:
+            continue
+        try:
+            entry = parent.lstat()
+        except OSError:
+            continue
+        if stat.S_ISLNK(entry.st_mode):
+            return parent
+    return None
+
+
 def _read_regular_bytes_no_follow(path: Path) -> bytes:
-    """Read one regular file without dereferencing its final directory entry."""
+    """Read a regular file without dereferencing it or a symlinked parent."""
     path = Path(path)
+    linked_parent = _symlink_parent(path)
+    if linked_parent is not None:
+        raise OSError(f"refusing symlink parent {linked_parent} for file: {path}")
     before = path.lstat()
     if stat.S_ISLNK(before.st_mode) or not stat.S_ISREG(before.st_mode):
         raise OSError(f"refusing non-regular or symlink file: {path}")
@@ -193,6 +211,49 @@ def _read_regular_bytes_no_follow(path: Path) -> bytes:
         os.close(fd)
 
 
+def _symlink_paths_no_follow(path: Path) -> tuple[str, ...]:
+    """List root/internal symlinks without reading files or following targets."""
+    root = Path(path)
+    if _symlink_parent(root) is not None:
+        return (".",)
+    try:
+        root_entry = root.lstat()
+    except OSError:
+        return ()
+    if stat.S_ISLNK(root_entry.st_mode):
+        return (".",)
+    if not stat.S_ISDIR(root_entry.st_mode):
+        return ()
+
+    symlinks: list[str] = []
+    for current, directory_names, file_names in os.walk(
+        root, topdown=True, followlinks=False
+    ):
+        current_path = Path(current)
+        safe_directories: list[str] = []
+        for name in sorted(directory_names):
+            candidate = current_path / name
+            try:
+                entry = candidate.lstat()
+            except OSError:
+                continue
+            relative = candidate.relative_to(root).as_posix()
+            if stat.S_ISLNK(entry.st_mode):
+                symlinks.append(relative)
+            elif stat.S_ISDIR(entry.st_mode):
+                safe_directories.append(name)
+        directory_names[:] = safe_directories
+        for name in sorted(file_names):
+            candidate = current_path / name
+            try:
+                entry = candidate.lstat()
+            except OSError:
+                continue
+            if stat.S_ISLNK(entry.st_mode):
+                symlinks.append(candidate.relative_to(root).as_posix())
+    return tuple(sorted(symlinks))
+
+
 def _tree_inventory(path: Path) -> tuple[str, tuple[str, ...]]:
     """Hash regular bytes and link text while never traversing a symlink."""
     root = Path(path)
@@ -214,6 +275,10 @@ def _tree_inventory(path: Path) -> tuple[str, tuple[str, ...]]:
         digest.update(_read_regular_bytes_no_follow(file_path))
         digest.update(b"\0")
 
+    linked_parent = _symlink_parent(root)
+    if linked_parent is not None:
+        add_link(linked_parent, ".")
+        return digest.hexdigest(), tuple(symlinks)
     root_entry = root.lstat()
     if stat.S_ISLNK(root_entry.st_mode):
         add_link(root, ".")

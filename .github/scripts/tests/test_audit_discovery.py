@@ -1,11 +1,16 @@
 from pathlib import Path
 
+import pytest
+
+import auditlib.discovery as discovery
 from auditlib.discovery import (
     HarnessAsset,
     SkillRoot,
+    _read_regular_bytes_no_follow,
     discover_harnesses,
     discover_skills,
     hash_tree,
+    read_python_source_no_follow,
 )
 from auditlib.models import AuditReport
 
@@ -475,6 +480,71 @@ def test_harness_root_symlink_is_inventoried_without_reading_target_metadata(
     assert first.distribution_name is None
     assert first.python_requires is None
     assert first.content_hash == second.content_hash
+
+
+@pytest.mark.parametrize(
+    "reader",
+    [_read_regular_bytes_no_follow, read_python_source_no_follow],
+)
+def test_no_follow_file_readers_reject_a_symlinked_parent(tmp_path, monkeypatch, reader):
+    outside = tmp_path / "outside"
+    target = outside / "secret.py"
+    _write(target, "SECRET = 'must-not-be-read'\n")
+    linked_parent = tmp_path / "asset" / "linked-parent"
+    linked_parent.parent.mkdir()
+    linked_parent.symlink_to(outside, target_is_directory=True)
+
+    opened: list[object] = []
+    real_open = discovery.os.open
+
+    def record_open(path, *args, **kwargs):
+        opened.append(path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(discovery.os, "open", record_open)
+
+    with pytest.raises(OSError, match="symlink parent"):
+        reader(linked_parent / "secret.py")
+
+    assert opened == []
+
+
+def test_skill_discovery_records_a_symlinked_parent_without_target_reads(
+    tmp_path, monkeypatch
+):
+    outside_parent = tmp_path / "outside-parent"
+    skill = outside_parent / "skills" / "fixture"
+    _write(
+        skill / "SKILL.md",
+        "---\nname: target-secret\ndescription: outside\n---\nfirst\n",
+    )
+    linked_parent = tmp_path / "linked-parent"
+    linked_parent.symlink_to(outside_parent, target_is_directory=True)
+    declared_root = linked_parent / "skills"
+
+    opened: list[object] = []
+    real_open = discovery.os.open
+
+    def record_open(path, *args, **kwargs):
+        opened.append(path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(discovery.os, "open", record_open)
+    first = discover_skills(
+        [SkillRoot(declared_root, owner="personal", required_profile="openai-codex")]
+    )[0]
+    with open(skill / "SKILL.md", "w", encoding="utf-8") as stream:
+        stream.write(
+            "---\nname: changed-secret\ndescription: outside\n---\nchanged\n"
+        )
+    second = discover_skills(
+        [SkillRoot(declared_root, owner="personal", required_profile="openai-codex")]
+    )[0]
+
+    assert first.asset_id == "skill:fixture"
+    assert first.symlink_paths == (".",)
+    assert first.content_hash == second.content_hash
+    assert opened == []
 
 
 def test_discovery_does_not_import_target_python(tmp_path):
