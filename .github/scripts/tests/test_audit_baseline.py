@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 import audit_baseline
 
 
@@ -152,3 +154,58 @@ def test_audit_exit_must_match_the_structured_report(tmp_path):
 
     assert comparison.ok is False
     assert "audit exit" in " ".join(comparison.errors)
+
+
+def test_repository_failure_cannot_hide_behind_a_check_owner_override(tmp_path):
+    repo_root = tmp_path / "repo"
+    baseline = audit_baseline.generate_baseline(_report(repo_root), repo_root)
+    current = _report(repo_root, failures=("schema",))
+    current["checks"][0]["owner"] = "personal"
+
+    with pytest.raises(audit_baseline.AuditBaselineError, match="owner mismatch"):
+        audit_baseline.compare_baseline(
+            baseline,
+            current,
+            repo_root,
+            audit_exit=1,
+        )
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("orphan", "unknown asset_id"),
+        ("duplicate", "duplicate asset_id"),
+        ("required", "required must be a boolean"),
+        ("severity", "unsupported severity"),
+        ("status", "unsupported status"),
+    ],
+)
+def test_malformed_report_invariants_are_rejected(tmp_path, case, message):
+    repo_root = tmp_path / "repo"
+    report = _report(repo_root, failures=("schema",))
+    if case == "orphan":
+        report["checks"][0]["asset_id"] = "skill:missing"
+    elif case == "duplicate":
+        report["assets"].append(dict(report["assets"][0]))
+    elif case == "required":
+        report["checks"][0]["required"] = "true"
+    elif case == "severity":
+        report["checks"][0]["severity"] = "error"
+    else:
+        report["checks"][0]["status"] = "FAILED"
+
+    with pytest.raises(audit_baseline.AuditBaselineError, match=message):
+        audit_baseline.generate_baseline(report, repo_root)
+
+
+def test_structured_report_exit_must_match_required_failure_semantics(tmp_path):
+    repo_root = tmp_path / "repo"
+    report = _report(repo_root, failures=("schema",))
+    report["exit_code"] = 0
+
+    with pytest.raises(
+        audit_baseline.AuditBaselineError,
+        match="exit_code does not match required failure semantics",
+    ):
+        audit_baseline.generate_baseline(report, repo_root)

@@ -14,6 +14,8 @@ from pathlib import Path
 
 SCHEMA_VERSION = 1
 SCOPE = "repository"
+_SEVERITIES = frozenset({"INFO", "WARNING", "ERROR"})
+_STATUSES = frozenset({"PASS", "FAIL", "BLOCKED", "NOT_APPLICABLE"})
 
 
 class AuditBaselineError(ValueError):
@@ -45,11 +47,9 @@ def generate_baseline(
     root = repo_root.expanduser().resolve(strict=False)
     repository_assets: list[dict[str, object]] = []
     repository_asset_ids: set[str] = set()
-    owners: dict[str, str] = {}
     for asset in assets:
         asset_id = _string_field(asset, "asset_id")
         owner = _string_field(asset, "owner")
-        owners[asset_id] = owner
         if owner != SCOPE:
             continue
         repository_asset_ids.add(asset_id)
@@ -82,9 +82,7 @@ def generate_baseline(
                 }
             )
             for check in checks
-            if _is_repository_required_failure(
-                check, owners, repository_asset_ids
-            )
+            if _is_repository_required_failure(check, repository_asset_ids)
         }
     )
     body: dict[str, object] = {
@@ -154,7 +152,121 @@ def _report_rows(
         isinstance(row, Mapping) for row in checks
     ):
         raise AuditBaselineError("audit report checks must be an array of objects")
-    return list(assets), list(checks)
+    asset_rows = list(assets)
+    check_rows = list(checks)
+    owners: dict[str, str] = {}
+    for asset in asset_rows:
+        asset_id = _string_field(asset, "asset_id")
+        if asset_id in owners:
+            raise AuditBaselineError(
+                f"duplicate asset_id in audit report: {asset_id}"
+            )
+        owners[asset_id] = _string_field(asset, "owner")
+        _string_field(asset, "kind")
+        _string_field(asset, "path")
+        logical_id = asset.get("logical_id")
+        if logical_id is not None and (
+            not isinstance(logical_id, str) or not logical_id
+        ):
+            raise AuditBaselineError(
+                f"audit asset {asset_id} has invalid logical_id"
+            )
+        editable = asset.get("editable")
+        if editable is not None and not isinstance(editable, bool):
+            raise AuditBaselineError(
+                f"audit asset {asset_id} editable must be a boolean"
+            )
+
+    for check in check_rows:
+        _validate_check_row(check, owners)
+
+    report_exit = report.get("exit_code")
+    if (
+        not isinstance(report_exit, int)
+        or isinstance(report_exit, bool)
+        or report_exit not in {0, 1}
+    ):
+        raise AuditBaselineError("structured report has no valid integer exit_code")
+    semantic_exit = int(
+        any(
+            check["required"] is True
+            and check["severity"] == "ERROR"
+            and check["status"] == "FAIL"
+            for check in check_rows
+        )
+    )
+    if report_exit != semantic_exit:
+        raise AuditBaselineError(
+            "structured report exit_code does not match required failure semantics"
+        )
+    return asset_rows, check_rows
+
+
+def _validate_check_row(
+    check: Mapping[str, object], owners: Mapping[str, str]
+) -> None:
+    asset_id = _string_field(check, "asset_id")
+    if asset_id not in owners:
+        raise AuditBaselineError(
+            f"audit check references unknown asset_id: {asset_id}"
+        )
+    owner = _string_field(check, "owner")
+    if owner != owners[asset_id]:
+        raise AuditBaselineError(
+            f"audit check owner mismatch for {asset_id}: {owner} != {owners[asset_id]}"
+        )
+    _string_field(check, "check_id")
+    _string_field(check, "profile")
+    if not isinstance(check.get("message"), str):
+        raise AuditBaselineError(f"audit check {asset_id} message must be a string")
+    if not isinstance(check.get("required"), bool):
+        raise AuditBaselineError(f"audit check {asset_id} required must be a boolean")
+    severity = check.get("severity")
+    if not isinstance(severity, str) or severity not in _SEVERITIES:
+        raise AuditBaselineError(
+            f"audit check {asset_id} has unsupported severity: {severity!r}"
+        )
+    status = check.get("status")
+    if not isinstance(status, str) or status not in _STATUSES:
+        raise AuditBaselineError(
+            f"audit check {asset_id} has unsupported status: {status!r}"
+        )
+    tier = check.get("tier")
+    if tier is not None and (
+        not isinstance(tier, int) or isinstance(tier, bool) or tier < 0
+    ):
+        raise AuditBaselineError(
+            f"audit check {asset_id} tier must be a non-negative integer or null"
+        )
+    command = check.get("command")
+    if command is not None and (
+        not isinstance(command, list)
+        or not all(isinstance(part, str) for part in command)
+    ):
+        raise AuditBaselineError(
+            f"audit check {asset_id} command must be an array of strings"
+        )
+    duration = check.get("duration_seconds")
+    if duration is not None and (
+        not isinstance(duration, (int, float))
+        or isinstance(duration, bool)
+        or duration < 0
+    ):
+        raise AuditBaselineError(
+            f"audit check {asset_id} duration_seconds must be non-negative or null"
+        )
+    for field in (
+        "evidence_method",
+        "evidence_summary",
+        "execution_context",
+        "outcome",
+        "remediation_hint",
+    ):
+        value = check.get(field)
+        if value is not None and not isinstance(value, str):
+            raise AuditBaselineError(
+                f"audit check {asset_id} {field} must be a string or null"
+            )
 
 
 def _repository_relative_path(
@@ -172,14 +284,11 @@ def _repository_relative_path(
 
 def _is_repository_required_failure(
     check: Mapping[str, object],
-    owners: Mapping[str, str],
     repository_asset_ids: set[str],
 ) -> bool:
     asset_id = _string_field(check, "asset_id")
-    owner = check.get("owner") or owners.get(asset_id)
     return (
-        owner == SCOPE
-        and asset_id in repository_asset_ids
+        asset_id in repository_asset_ids
         and check.get("required") is True
         and check.get("severity") == "ERROR"
         and check.get("status") == "FAIL"

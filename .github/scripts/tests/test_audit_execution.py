@@ -1,5 +1,7 @@
 import json
 import os
+import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -28,6 +30,26 @@ from auditlib.reporting import render_json, render_markdown
 def _write(path: Path, content: str = "") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
+
+
+def _wait_for_path(path: Path, *, timeout: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        if time.monotonic() >= deadline:
+            pytest.fail(f"timed out waiting for {path.name}")
+        time.sleep(0.01)
+
+
+def _wait_for_process_exit(pid: int, *, timeout: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        if time.monotonic() >= deadline:
+            pytest.fail(f"process {pid} still exists")
+        time.sleep(0.01)
 
 
 def _skill(repo_root: Path, name: str = "demo") -> None:
@@ -727,6 +749,88 @@ def test_successful_leader_with_live_descendant_is_cleaned_before_return(tmp_pat
         pytest.fail("descendant process still exists after run_checked returned")
     release.touch()
     assert not late_marker.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process discovery")
+def test_detached_descendant_with_inherited_pipes_is_bounded_and_token_scoped(
+    tmp_path,
+):
+    child_pid_path = tmp_path / "detached-child.pid"
+    child_release = tmp_path / "release-detached-child"
+    late_marker = tmp_path / "detached-child-wrote-after-return"
+    unrelated_ready = tmp_path / "unrelated-ready"
+    unrelated_release = tmp_path / "release-unrelated"
+    child = (
+        "import os,sys; from pathlib import Path; "
+        "pid,release,late=map(Path,sys.argv[1:]); "
+        "pid.write_text(str(os.getpid())); "
+        "exec(\"while not release.exists():\\n pass\"); "
+        "late.write_text('survived')"
+    )
+    leader = (
+        "import subprocess,sys; from pathlib import Path; "
+        "subprocess.Popen([sys.executable, '-c', sys.argv[1], "
+        "sys.argv[2], sys.argv[3], sys.argv[4]], start_new_session=True); "
+        "pid=Path(sys.argv[2]); "
+        "exec(\"while not pid.exists():\\n pass\")"
+    )
+    unrelated = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; from pathlib import Path; "
+                "ready,release=map(Path,sys.argv[1:]); ready.touch(); "
+                "exec(\"while not release.exists():\\n pass\")"
+            ),
+            str(unrelated_ready),
+            str(unrelated_release),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    child_pid: int | None = None
+    child_exited = False
+    try:
+        _wait_for_path(unrelated_ready)
+        started_at = time.monotonic()
+        result = _run_allowed(
+            [
+                sys.executable,
+                "-c",
+                leader,
+                child,
+                str(child_pid_path),
+                str(child_release),
+                str(late_marker),
+            ],
+            timeout=1,
+        )
+        elapsed = time.monotonic() - started_at
+
+        _wait_for_path(child_pid_path)
+        child_pid = int(child_pid_path.read_text(encoding="utf-8"))
+        assert elapsed < 2.0
+        assert result.status is Status.FAIL
+        assert result.outcome is OutcomeCategory.DESCENDANT_PROCESS_LEAK
+        assert not late_marker.exists()
+        _wait_for_process_exit(child_pid)
+        child_exited = True
+        assert unrelated.poll() is None
+        child_release.touch()
+        assert not late_marker.exists()
+    finally:
+        child_release.touch(exist_ok=True)
+        if child_pid is None and child_pid_path.exists():
+            child_pid = int(child_pid_path.read_text(encoding="utf-8"))
+        if child_pid is not None and not child_exited:
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        unrelated_release.touch(exist_ok=True)
+        unrelated.wait(timeout=2)
 
 
 def test_dual_noisy_streams_are_drained_without_deadlock_and_bounded():
@@ -1666,6 +1770,14 @@ def test_ci_runs_audit_tests_and_always_uploads_static_reports():
     assert '--audit-exit "${audit_status}"' in text
     assert "if: always()" in text
     assert "actions/upload-artifact@v4" in text
+
+
+def test_audit_requirements_exactly_pin_click_for_test_imports():
+    requirements = (
+        Path(__file__).parents[1] / "requirements-audit.txt"
+    ).read_text(encoding="utf-8")
+
+    assert "click==8.4.2" in requirements.splitlines()
 
 
 def test_static_reports_survive_duplicate_symlink_and_broken_skill_evidence(

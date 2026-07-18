@@ -193,6 +193,39 @@ def test_markdown_structured_evidence_normalises_ephemeral_audit_paths():
     assert "remediation=Fix the failing test" in first
 
 
+def test_json_structured_evidence_normalises_ephemeral_audit_paths():
+    def rendered(temp_root: str) -> str:
+        check = CheckResult(
+            "harness:a",
+            "offline-tests",
+            "offline",
+            Status.FAIL,
+            Severity.ERROR,
+            True,
+            f"tests failed in {temp_root}/pycache-0; token=[REDACTED]",
+            command=("python", "-m", "pytest", f"{temp_root}/tests/test_core.py"),
+            tier=3,
+            duration_seconds=0.2,
+            evidence_method="subprocess",
+            evidence_summary=f"pytest failed in {temp_root}/pycache-0",
+            remediation_hint=f"Inspect {temp_root}/tests/test_core.py and rerun.",
+        )
+        return render_json(
+            AuditReport(
+                [Asset("harness:a", "harness", "/repo/a", "repository")],
+                [check],
+            )
+        )
+
+    first = rendered("/tmp/audit-assets-offline-one")
+    second = rendered("/private/var/tmp/audit-assets-offline-two")
+
+    assert first == second
+    assert "<audit-temp>" in first
+    assert "audit-assets-offline-" not in first
+    assert "[REDACTED]" in first
+
+
 def test_json_is_stable_regardless_of_input_order():
     a = Asset("skill:a", "skill", "/tmp/a", "personal")
     b = Asset("skill:b", "skill", "/tmp/b", "personal")

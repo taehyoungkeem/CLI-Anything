@@ -2,9 +2,21 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Mapping, Sequence
+
+
+_AUDIT_TEMP_PATH = re.compile(
+    r"(?:[A-Za-z]:)?(?:[/\\][^/\\\s;|,\]\)\"']+)*"
+    r"[/\\]audit-assets-(?:offline|installed)-[^/\\\s;|,\]\)\"']+"
+)
+
+
+def normalise_audit_temp_paths(value: str) -> str:
+    """Replace audit-owned random temporary roots with one stable marker."""
+    return _AUDIT_TEMP_PATH.sub("<audit-temp>", value)
 
 
 class Status(str, Enum):
@@ -124,16 +136,34 @@ class CheckResult:
         return {
             "asset_id": self.asset_id,
             "check_id": self.check_id,
-            "command": list(self.command),
+            "command": [
+                normalise_audit_temp_paths(part) for part in self.command
+            ],
             "duration_seconds": self.duration_seconds,
-            "evidence_method": self.evidence_method,
-            "evidence_summary": self.evidence_summary,
-            "execution_context": self.execution_context,
-            "message": self.message,
+            "evidence_method": (
+                None
+                if self.evidence_method is None
+                else normalise_audit_temp_paths(self.evidence_method)
+            ),
+            "evidence_summary": (
+                None
+                if self.evidence_summary is None
+                else normalise_audit_temp_paths(self.evidence_summary)
+            ),
+            "execution_context": (
+                None
+                if self.execution_context is None
+                else normalise_audit_temp_paths(self.execution_context)
+            ),
+            "message": normalise_audit_temp_paths(self.message),
             "outcome": self.outcome.value if self.outcome is not None else None,
             "owner": self.owner,
             "profile": self.profile,
-            "remediation_hint": self.remediation_hint,
+            "remediation_hint": (
+                None
+                if self.remediation_hint is None
+                else normalise_audit_temp_paths(self.remediation_hint)
+            ),
             "required": self.required,
             "severity": self.severity.value,
             "status": self.status.value,
@@ -317,9 +347,11 @@ class AuditReport:
                 check.status.value,
                 check.severity.value,
                 check.required,
-                check.message,
-                tuple(check.command),
-                check.execution_context or "",
+                normalise_audit_temp_paths(check.message),
+                tuple(
+                    normalise_audit_temp_paths(part) for part in check.command
+                ),
+                normalise_audit_temp_paths(check.execution_context or ""),
                 check.tier if check.tier is not None else 99,
                 check.outcome.value if check.outcome is not None else "",
                 check.owner or "",
@@ -328,9 +360,9 @@ class AuditReport:
                     if check.duration_seconds is not None
                     else -1.0
                 ),
-                check.evidence_method or "",
-                check.evidence_summary or "",
-                check.remediation_hint or "",
+                normalise_audit_temp_paths(check.evidence_method or ""),
+                normalise_audit_temp_paths(check.evidence_summary or ""),
+                normalise_audit_temp_paths(check.remediation_hint or ""),
             ),
         )
         return {

@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 import json
-import re
 from collections import Counter
 from typing import Iterable, Sequence
 
-from .models import AuditReport, CheckResult, Status
-
-
-_AUDIT_TEMP_PATH = re.compile(
-    r"(?:[A-Za-z]:)?(?:[/\\][^/\\\s;|,\]\)\"']+)*"
-    r"[/\\]audit-assets-(?:offline|installed)-[^/\\\s;|,\]\)\"']+"
+from .models import (
+    AuditReport,
+    CheckResult,
+    Status,
+    normalise_audit_temp_paths,
 )
 
 
@@ -27,7 +25,7 @@ def _cell(value: object) -> str:
 
 def _stable_cell(value: object) -> str:
     """Remove audit-owned random temporary roots from human-facing evidence."""
-    return _cell(_AUDIT_TEMP_PATH.sub("<audit-temp>", str(value)))
+    return _cell(normalise_audit_temp_paths(str(value)))
 
 
 def _table(headers: Sequence[str], rows: Iterable[Sequence[object]]) -> list[str]:
@@ -53,16 +51,16 @@ def _check_sort_key(check: CheckResult) -> tuple[object, ...]:
         check.status.value,
         check.severity.value,
         check.required,
-        check.message,
-        tuple(check.command),
-        check.execution_context or "",
+        normalise_audit_temp_paths(check.message),
+        tuple(normalise_audit_temp_paths(part) for part in check.command),
+        normalise_audit_temp_paths(check.execution_context or ""),
         check.tier if check.tier is not None else 99,
         check.outcome.value if check.outcome is not None else "",
         check.owner or "",
         check.duration_seconds if check.duration_seconds is not None else -1.0,
-        check.evidence_method or "",
-        check.evidence_summary or "",
-        check.remediation_hint or "",
+        normalise_audit_temp_paths(check.evidence_method or ""),
+        normalise_audit_temp_paths(check.evidence_summary or ""),
+        normalise_audit_temp_paths(check.remediation_hint or ""),
     )
 
 

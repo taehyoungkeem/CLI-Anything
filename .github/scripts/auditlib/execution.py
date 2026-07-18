@@ -10,15 +10,18 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 
-from .models import OutcomeCategory, Status
+from .models import OutcomeCategory, Status, normalise_audit_temp_paths
 
 
 MAX_OUTPUT_BYTES = 8 * 1024
@@ -27,6 +30,10 @@ REDACTION_MARKER = "[REDACTED]"
 TRUNCATION_MARKER = "[truncated]"
 BLOCKED_CONTEXT = "blocked/no-verified-sandbox"
 UNISOLATED_CONTEXT = "unisolated/user-trusted"
+_AUDIT_PROCESS_TOKEN_ENV = "_CODEX_AUDIT_PROCESS_TOKEN"
+_PROCESS_TERM_GRACE_SECONDS = 0.2
+_PROCESS_KILL_GRACE_SECONDS = 0.8
+_READER_JOIN_SECONDS = 0.5
 
 _SENSITIVE_CORE = (
     r"(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|key|password|"
@@ -58,6 +65,10 @@ _ENVIRONMENT_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _UNSAFE_ACTION = re.compile(
     rf"(?i)(?<![a-z0-9])({'|'.join(sorted(UNSAFE_ACTIONS))})(?![a-z0-9])"
 )
+
+
+class ProcessCleanupUnavailable(RuntimeError):
+    """The platform cannot safely enumerate audit-owned descendants."""
 
 
 @dataclass(frozen=True)
@@ -196,16 +207,20 @@ class ExecutionResult:
     def to_dict(self) -> dict[str, object]:
         """Return a deterministic JSON-ready record."""
         return {
-            "command": list(self.command),
+            "command": [
+                normalise_audit_temp_paths(part) for part in self.command
+            ],
             "duration_seconds": self.duration_seconds,
-            "execution_context": self.execution_context,
+            "execution_context": normalise_audit_temp_paths(
+                self.execution_context
+            ),
             "exit_code": self.exit_code,
-            "message": self.message,
+            "message": normalise_audit_temp_paths(self.message),
             "outcome": self.outcome.value if self.outcome is not None else None,
             "started": self.started,
             "status": self.status.value,
-            "stderr": self.stderr,
-            "stdout": self.stdout,
+            "stderr": normalise_audit_temp_paths(self.stderr),
+            "stdout": normalise_audit_temp_paths(self.stdout),
         }
 
 
@@ -331,6 +346,26 @@ def run_checked(
             outcome=OutcomeCategory.POLICY_BLOCKED,
         )
 
+    if not _process_cleanup_supported():
+        return _result(
+            command=reported_command,
+            status=Status.BLOCKED,
+            message=(
+                "process cleanup is unavailable on this platform; "
+                "process was not started"
+            ),
+            context=execution_policy.execution_context,
+            started=False,
+            outcome=OutcomeCategory.POLICY_BLOCKED,
+        )
+
+    process_token = secrets.token_hex(32)
+    environment = {
+        **environment,
+        _AUDIT_PROCESS_TOKEN_ENV: process_token,
+    }
+    secret_values = tuple(dict.fromkeys((*secret_values, process_token)))
+
     started_at = time.monotonic()
     try:
         process = subprocess.Popen(
@@ -381,34 +416,52 @@ def run_checked(
 
     timed_out = False
     wait_error: OSError | None = None
+    cleanup_verified = True
     try:
         process.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
-        _terminate_process_group(process)
+        cleanup_verified = _terminate_audit_processes(process, process_token)
     except OSError as error:
         wait_error = error
-        _terminate_process_group(process)
+        cleanup_verified = _terminate_audit_processes(process, process_token)
     cleanup_anomaly: str | None = None
-    if not timed_out and wait_error is None and _process_group_has_members(process):
-        cleanup_anomaly = (
-            "leader exited while descendant process-group members survived"
-        )
-        _terminate_process_group(process)
+    if not timed_out and wait_error is None:
+        try:
+            token_processes = _audit_process_ids(process_token)
+        except ProcessCleanupUnavailable:
+            cleanup_anomaly = (
+                "leader exited but audit descendant cleanup could not be verified"
+            )
+            cleanup_verified = False
+            if _process_group_has_members(process):
+                _terminate_process_group(process)
+        else:
+            if _process_group_has_members(process) or token_processes:
+                cleanup_anomaly = (
+                    "leader exited while audit descendant processes survived"
+                )
+                cleanup_verified = _terminate_audit_processes(
+                    process, process_token
+                )
+                if not cleanup_verified:
+                    cleanup_anomaly += "; cleanup could not be verified"
 
-    readers_stopped = _join_readers(readers)
+    readers_stopped = _join_readers(readers, timeout=_READER_JOIN_SECONDS)
     if not readers_stopped:
         if cleanup_anomaly is None and not timed_out and wait_error is None:
             cleanup_anomaly = "leader exited with open descendant reader pipes"
-        _terminate_process_group(process)
-        readers_stopped = _join_readers(readers)
-    if not readers_stopped:
-        for stream in (process.stdout, process.stderr):
-            try:
-                stream.close()
-            except OSError:
-                pass
-        _join_readers(readers)
+        cleanup_verified = (
+            _terminate_audit_processes(process, process_token)
+            and cleanup_verified
+        )
+        if not cleanup_verified and cleanup_anomaly is not None:
+            cleanup_anomaly += "; cleanup could not be verified"
+        readers_stopped = _join_readers(
+            readers, timeout=_READER_JOIN_SECONDS
+        )
+        if not readers_stopped:
+            cleanup_verified = False
 
     stdout = stdout_buffer.render(secret_values)
     stderr = stderr_buffer.render(secret_values)
@@ -417,7 +470,14 @@ def run_checked(
         return _result(
             command=reported_command,
             status=Status.FAIL,
-            message=f"command timed out after {timeout:g} seconds",
+            message=(
+                f"command timed out after {timeout:g} seconds"
+                + (
+                    " and descendant cleanup could not be verified"
+                    if not cleanup_verified
+                    else ""
+                )
+            ),
             context=execution_policy.execution_context,
             started=True,
             stdout=stdout,
@@ -429,7 +489,14 @@ def run_checked(
         return _result(
             command=reported_command,
             status=Status.FAIL,
-            message="started process could not be reaped cleanly",
+            message=(
+                "started process could not be reaped cleanly"
+                + (
+                    "; descendant cleanup could not be verified"
+                    if not cleanup_verified
+                    else ""
+                )
+            ),
             context=execution_policy.execution_context,
             started=True,
             stdout=stdout,
@@ -445,7 +512,14 @@ def run_checked(
         return _result(
             command=reported_command,
             status=Status.FAIL,
-            message=cleanup_anomaly + "; process group terminated",
+            message=(
+                cleanup_anomaly
+                + (
+                    "; audit descendants terminated"
+                    if cleanup_verified
+                    else "; audit descendants may remain"
+                )
+            ),
             context=execution_policy.execution_context,
             started=True,
             exit_code=return_code,
@@ -699,6 +773,183 @@ def _find_unsafe_action(command: Sequence[str]) -> str | None:
         if match is not None:
             return match.group(1).lower()
     return None
+
+
+@lru_cache(maxsize=1)
+def _process_cleanup_supported() -> bool:
+    """Return whether same-UID token process discovery is usable."""
+    if os.name != "posix" or not hasattr(os, "getuid"):
+        return False
+    if sys.platform.startswith("linux"):
+        try:
+            with open(f"/proc/{os.getpid()}/environ", "rb") as stream:
+                stream.read(1)
+        except OSError:
+            return False
+        return True
+    if sys.platform == "darwin":
+        try:
+            rows = _darwin_process_rows("-p", str(os.getpid()))
+        except ProcessCleanupUnavailable:
+            return False
+        return any(
+            pid == os.getpid() and uid == os.getuid()
+            for pid, uid, _ in rows
+        )
+    return False
+
+
+def _audit_process_ids(process_token: str) -> tuple[int, ...]:
+    """Find same-UID processes carrying the exact private audit token."""
+    if not _process_cleanup_supported():
+        raise ProcessCleanupUnavailable("process discovery is unavailable")
+    if sys.platform.startswith("linux"):
+        return _linux_audit_process_ids(process_token)
+    if sys.platform == "darwin":
+        needle = (
+            f"{_AUDIT_PROCESS_TOKEN_ENV}={process_token}".encode("ascii")
+        )
+        return tuple(
+            sorted(
+                pid
+                for pid, uid, command_and_environment in _darwin_process_rows(
+                    "-axo"
+                )
+                if pid != os.getpid()
+                and uid == os.getuid()
+                and needle in command_and_environment.split()
+            )
+        )
+    raise ProcessCleanupUnavailable("process discovery is unavailable")
+
+
+def _linux_audit_process_ids(process_token: str) -> tuple[int, ...]:
+    needle = f"{_AUDIT_PROCESS_TOKEN_ENV}={process_token}".encode("ascii")
+    matches: list[int] = []
+    try:
+        entries = os.scandir("/proc")
+    except OSError as error:
+        raise ProcessCleanupUnavailable(
+            "process discovery is unavailable"
+        ) from error
+    with entries:
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid == os.getpid():
+                continue
+            try:
+                stat_result = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                raise ProcessCleanupUnavailable(
+                    "process discovery is unavailable"
+                ) from error
+            if stat_result.st_uid != os.getuid():
+                continue
+            try:
+                with open(f"{entry.path}/environ", "rb") as stream:
+                    environment = stream.read()
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                raise ProcessCleanupUnavailable(
+                    "process environment inspection is unavailable"
+                ) from error
+            if needle in environment.split(b"\0"):
+                matches.append(pid)
+    return tuple(sorted(matches))
+
+
+def _darwin_process_rows(
+    *selection: str,
+) -> tuple[tuple[int, int, bytes], ...]:
+    ps = "/bin/ps" if os.access("/bin/ps", os.X_OK) else shutil.which(
+        "ps", path=os.defpath
+    )
+    if ps is None:
+        raise ProcessCleanupUnavailable("process discovery is unavailable")
+    if selection == ("-axo",):
+        command = (ps, "eww", "-axo", "pid=,uid=,command=")
+    else:
+        command = (ps, "eww", *selection, "-o", "pid=,uid=,command=")
+    try:
+        completed = subprocess.run(
+            command,
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env={"PATH": os.defpath, "LC_ALL": "C"},
+            timeout=1.0,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ProcessCleanupUnavailable(
+            "process discovery is unavailable"
+        ) from error
+    if completed.returncode != 0:
+        raise ProcessCleanupUnavailable("process discovery is unavailable")
+
+    rows: list[tuple[int, int, bytes]] = []
+    for line in completed.stdout.splitlines():
+        fields = line.split(None, 2)
+        if len(fields) != 3:
+            continue
+        try:
+            pid = int(fields[0])
+            uid = int(fields[1])
+        except ValueError:
+            continue
+        rows.append((pid, uid, fields[2]))
+    return tuple(rows)
+
+
+def _terminate_audit_processes(
+    process: subprocess.Popen[bytes], process_token: str
+) -> bool:
+    """Terminate the original group and every inherited-token escapee."""
+    if process.poll() is None or _process_group_has_members(process):
+        _terminate_process_group(process)
+    try:
+        return _terminate_token_processes(process_token)
+    except ProcessCleanupUnavailable:
+        return False
+
+
+def _terminate_token_processes(process_token: str) -> bool:
+    if not _audit_process_ids(process_token):
+        return True
+    _signal_token_processes(process_token, signal.SIGTERM)
+    if _wait_for_token_processes(process_token, _PROCESS_TERM_GRACE_SECONDS):
+        return True
+    _signal_token_processes(process_token, signal.SIGKILL)
+    return _wait_for_token_processes(
+        process_token, _PROCESS_KILL_GRACE_SECONDS
+    )
+
+
+def _signal_token_processes(process_token: str, requested_signal: int) -> None:
+    for pid in _audit_process_ids(process_token):
+        try:
+            os.kill(pid, requested_signal)
+        except ProcessLookupError:
+            continue
+        except PermissionError as error:
+            raise ProcessCleanupUnavailable(
+                "audit-owned process termination is unavailable"
+            ) from error
+
+
+def _wait_for_token_processes(process_token: str, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while True:
+        if not _audit_process_ids(process_token):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.01, remaining))
 
 
 def _process_group_has_members(process: subprocess.Popen[bytes]) -> bool:
