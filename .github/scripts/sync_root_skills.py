@@ -9,7 +9,10 @@ letting a path lookup escape the repository.
 from __future__ import annotations
 
 import inspect
+import ntpath
 import os
+import posixpath
+import re
 import secrets
 import stat
 import sys
@@ -25,6 +28,7 @@ RESOURCE_DIRECTORIES = ("scripts", "references", "assets")
 RESOURCE_TARGET_ALIASES = {
     "cli-anything-iterm2-ctl": ("cli-anything-iterm2",),
 }
+AGENT_SKILL_ID = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 
 
 class SyncSafetyError(RuntimeError):
@@ -70,6 +74,64 @@ def _path_label(parts: tuple[str, ...]) -> str:
     return "/".join(parts) or "."
 
 
+def _validate_relative_parts(
+    parts: tuple[str, ...],
+    *,
+    description: str,
+) -> tuple[str, ...]:
+    """Validate a relative path before it reaches any dir-fd operation."""
+    if isinstance(parts, (str, bytes)):
+        raise SyncSafetyError(f"invalid {description}: path parts must be a tuple")
+    validated = tuple(parts)
+    if not validated:
+        raise SyncSafetyError(f"invalid {description}: empty relative path")
+    for component in validated:
+        if not isinstance(component, str):
+            raise SyncSafetyError(
+                f"invalid {description}: non-string path component {component!r}"
+            )
+        drive, _tail = ntpath.splitdrive(component)
+        if (
+            not component
+            or component in {".", ".."}
+            or "\x00" in component
+            or "/" in component
+            or "\\" in component
+            or drive
+            or posixpath.isabs(component)
+            or ntpath.isabs(component)
+        ):
+            raise SyncSafetyError(
+                f"invalid {description} component: {component!r}"
+            )
+    return validated
+
+
+def _validate_skill_id(skill_id: str, *, description: str) -> str:
+    _validate_relative_parts((skill_id,), description=description)
+    if len(skill_id) > 64 or AGENT_SKILL_ID.fullmatch(skill_id) is None:
+        raise SyncSafetyError(
+            f"invalid Agent Skills identifier for {description}: {skill_id!r}"
+        )
+    return skill_id
+
+
+def _validated_alias_config() -> dict[str, tuple[str, ...]]:
+    validated: dict[str, tuple[str, ...]] = {}
+    for source_id, configured_aliases in RESOURCE_TARGET_ALIASES.items():
+        source_id = _validate_skill_id(source_id, description="alias source id")
+        if isinstance(configured_aliases, (str, bytes)):
+            raise SyncSafetyError(
+                f"invalid aliases for {source_id}: expected a sequence of ids"
+            )
+        aliases = tuple(
+            _validate_skill_id(alias, description=f"alias for {source_id}")
+            for alias in configured_aliases
+        )
+        validated[source_id] = aliases
+    return validated
+
+
 class _RepoAnchor:
     """An open canonical repository directory used for every path traversal."""
 
@@ -102,13 +164,14 @@ class _RepoAnchor:
             raise SyncSafetyError(
                 f"{description} is outside repository: {absolute}"
             ) from exc
-        parts = tuple(relative.parts)
-        if any(part in {"", ".", ".."} or "/" in part for part in parts):
-            raise SyncSafetyError(f"unsafe {description} path: {relative}")
-        return parts
+        return _validate_relative_parts(
+            tuple(relative.parts),
+            description=description,
+        )
 
     def absolute(self, parts: tuple[str, ...]) -> Path:
-        return self.root.joinpath(*parts)
+        validated = _validate_relative_parts(parts, description="anchored path")
+        return self.root.joinpath(*validated)
 
 
 def _entry_stat(
@@ -118,6 +181,11 @@ def _entry_stat(
     *,
     missing_ok: bool = False,
 ):
+    validated = _validate_relative_parts(full_parts, description="dir-fd path")
+    if name != validated[-1]:
+        raise SyncSafetyError(
+            f"invalid dir-fd path: final component {name!r} does not match plan"
+        )
     try:
         return os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
     except FileNotFoundError:
@@ -132,6 +200,7 @@ def _open_existing_dir(
     *,
     missing_ok: bool = False,
 ) -> int | None:
+    parts = _validate_relative_parts(parts, description="directory path")
     current_fd = os.dup(anchor_fd)
     traversed: list[str] = []
     try:
@@ -233,10 +302,16 @@ def _canonical_skill_id(source: Path) -> str:
         package_index = parts.index("cli_anything") + 1
         if package_index < len(parts):
             package_name = parts[package_index]
-            return f"cli-anything-{package_name.replace('_', '-')}"
+            return _validate_skill_id(
+                f"cli-anything-{package_name.replace('_', '-')}",
+                description="canonical skill id",
+            )
 
     software_dir = parts[0]
-    return f"cli-anything-{software_dir.replace('_', '-')}"
+    return _validate_skill_id(
+        f"cli-anything-{software_dir.replace('_', '-')}",
+        description="canonical skill id",
+    )
 
 
 def _rewrite_name_frontmatter(content: str, skill_id: str) -> str:
@@ -471,10 +546,49 @@ def _walk_resource_dir(
     return resources
 
 
+def _root_skills_parts(anchor: _RepoAnchor) -> tuple[str, ...]:
+    parts = anchor.relative_parts(
+        ROOT_SKILLS_DIR,
+        description="root skills directory",
+    )
+    if parts != ("skills",):
+        raise SyncSafetyError(
+            "invalid root skills directory: expected repository-relative skills/"
+        )
+    return parts
+
+
+def _validated_target_parts(
+    root_skills_parts: tuple[str, ...],
+    skill_id: str,
+    relative_tail: tuple[str, ...],
+) -> tuple[str, ...]:
+    root_parts = _validate_relative_parts(
+        root_skills_parts,
+        description="root skills target",
+    )
+    if root_parts != ("skills",):
+        raise SyncSafetyError(
+            "invalid mirror target root: expected repository-relative skills/"
+        )
+    safe_id = _validate_skill_id(skill_id, description="mirror target skill id")
+    tail = _validate_relative_parts(relative_tail, description="mirror target tail")
+    target_parts = _validate_relative_parts(
+        (*root_parts, safe_id, *tail),
+        description="mirror target",
+    )
+    if len(target_parts) < 3 or target_parts[:2] != ("skills", safe_id):
+        raise SyncSafetyError(
+            f"invalid mirror target shape: {_path_label(target_parts)}"
+        )
+    return target_parts
+
+
 def _source_mirrors(
     anchor: _RepoAnchor,
     source: Path,
     root_skills_parts: tuple[str, ...],
+    aliases: dict[str, tuple[str, ...]],
 ) -> list[_SyncPlanEntry]:
     source_parts = anchor.relative_parts(source, description="source")
     source_bytes, source_mode = _read_regular(anchor, source_parts)
@@ -483,19 +597,23 @@ def _source_mirrors(
     except UnicodeDecodeError as exc:
         raise SyncSafetyError(f"source SKILL.md is not UTF-8: {source}") from exc
     skill_id = _canonical_skill_id(source)
-    target_dir_parts = (*root_skills_parts, skill_id)
+    skill_target_parts = _validated_target_parts(
+        root_skills_parts,
+        skill_id,
+        ("SKILL.md",),
+    )
     expected = _rewrite_name_frontmatter(content, skill_id).encode("utf-8")
     mirrors = [
         _SyncPlanEntry(
             source,
-            anchor.absolute((*target_dir_parts, "SKILL.md")),
-            (*target_dir_parts, "SKILL.md"),
+            anchor.absolute(skill_target_parts),
+            skill_target_parts,
             expected,
             source_mode,
         )
     ]
     source_dir_parts = source_parts[:-1]
-    resource_target_ids = (skill_id, *RESOURCE_TARGET_ALIASES.get(skill_id, ()))
+    resource_target_ids = (skill_id, *aliases.get(skill_id, ()))
     for directory_name in RESOURCE_DIRECTORIES:
         resource_root = (*source_dir_parts, directory_name)
         for resource_parts, resource_bytes, resource_mode in _walk_resource_dir(
@@ -504,7 +622,11 @@ def _source_mirrors(
             relative_resource = resource_parts[len(source_dir_parts) :]
             source_file = anchor.absolute(resource_parts)
             for target_id in resource_target_ids:
-                target_parts = (*root_skills_parts, target_id, *relative_resource)
+                target_parts = _validated_target_parts(
+                    root_skills_parts,
+                    target_id,
+                    relative_resource,
+                )
                 mirrors.append(
                     _SyncPlanEntry(
                         source_file,
@@ -533,13 +655,16 @@ def _discover_resources(source: Path) -> list[Path]:
 def _expected_mirror_files(source: Path) -> list[tuple[Path, Path, bytes]]:
     """Compatibility helper used by validate_root_skills.py."""
     with _RepoAnchor(REPO_ROOT) as anchor:
-        root_skills_parts = anchor.relative_parts(
-            ROOT_SKILLS_DIR,
-            description="root skills directory",
-        )
+        root_skills_parts = _root_skills_parts(anchor)
+        aliases = _validated_alias_config()
         return [
             (mirror.source, mirror.target, mirror.expected)
-            for mirror in _source_mirrors(anchor, source, root_skills_parts)
+            for mirror in _source_mirrors(
+                anchor,
+                source,
+                root_skills_parts,
+                aliases,
+            )
         ]
 
 
@@ -575,22 +700,68 @@ def _preflight_directory_prefix(
         os.close(directory_fd)
 
 
-def _build_sync_plan(anchor: _RepoAnchor) -> list[_SyncPlanEntry]:
-    root_skills_parts = anchor.relative_parts(
-        ROOT_SKILLS_DIR,
-        description="root skills directory",
+def _validate_plan_entry(anchor: _RepoAnchor, entry: _SyncPlanEntry) -> None:
+    anchor.relative_parts(entry.source, description="plan source")
+    target_parts = _validate_relative_parts(
+        entry.target_parts,
+        description="plan target",
     )
+    if len(target_parts) < 3:
+        raise SyncSafetyError(
+            f"invalid mirror target shape: {_path_label(target_parts)}"
+        )
+    reconstructed = _validated_target_parts(
+        (target_parts[0],),
+        target_parts[1],
+        target_parts[2:],
+    )
+    expected_target = anchor.absolute(reconstructed)
+    actual_target = Path(os.path.abspath(os.fspath(entry.target)))
+    if reconstructed != target_parts or actual_target != expected_target:
+        raise SyncSafetyError(
+            f"invalid anchored mirror target: {_path_label(target_parts)}"
+        )
+
+
+def _reject_plan_target_collisions(plan: list[_SyncPlanEntry]) -> None:
+    ordered = sorted((entry.target_parts, entry.source) for entry in plan)
+    previous: tuple[str, ...] | None = None
+    previous_source: Path | None = None
+    for current, current_source in ordered:
+        if previous is not None and current == previous:
+            raise SyncSafetyError(
+                f"duplicate mirror target: {_path_label(current)}"
+            )
+        if (
+            previous is not None
+            and len(previous) < len(current)
+            and current[: len(previous)] == previous
+        ):
+            raise SyncSafetyError(
+                "file target prefix collision: "
+                f"{_path_label(previous)} from {previous_source} conflicts with "
+                f"{_path_label(current)} from {current_source}"
+            )
+        previous = current
+        previous_source = current_source
+
+
+def _build_sync_plan(anchor: _RepoAnchor) -> list[_SyncPlanEntry]:
+    aliases = _validated_alias_config()
+    root_skills_parts = _root_skills_parts(anchor)
     _preflight_directory_prefix(anchor, root_skills_parts)
     plan: list[_SyncPlanEntry] = []
-    seen_targets: set[tuple[str, ...]] = set()
     for source in _discover_sources_with_anchor(anchor):
-        for mirror in _source_mirrors(anchor, source, root_skills_parts):
-            if mirror.target_parts in seen_targets:
-                raise SyncSafetyError(
-                    f"duplicate mirror target: {_path_label(mirror.target_parts)}"
-                )
-            seen_targets.add(mirror.target_parts)
+        for mirror in _source_mirrors(
+            anchor,
+            source,
+            root_skills_parts,
+            aliases,
+        ):
+            _validate_plan_entry(anchor, mirror)
             plan.append(mirror)
+
+    _reject_plan_target_collisions(plan)
 
     # This entire pass completes before mkdir or write.  An unsafe late target
     # therefore cannot leave earlier, otherwise-safe mirror files half-written.
@@ -600,6 +771,7 @@ def _build_sync_plan(anchor: _RepoAnchor) -> list[_SyncPlanEntry]:
 
 
 def _open_or_create_dir(anchor_fd: int, parts: tuple[str, ...]) -> int:
+    parts = _validate_relative_parts(parts, description="destination directory")
     current_fd = os.dup(anchor_fd)
     traversed: list[str] = []
     try:
@@ -673,6 +845,7 @@ def _atomic_replace(
     expected: bytes,
     mode: int,
 ) -> None:
+    _validate_relative_parts((target_name,), description="atomic target")
     temp_name = ""
     temp_fd: int | None = None
     flags = (
@@ -684,6 +857,7 @@ def _atomic_replace(
     )
     for _attempt in range(128):
         candidate = f".root-skill-sync-{os.getpid()}-{secrets.token_hex(8)}"
+        _validate_relative_parts((candidate,), description="atomic temp file")
         try:
             temp_fd = os.open(candidate, flags, mode, dir_fd=parent_fd)
         except FileExistsError:

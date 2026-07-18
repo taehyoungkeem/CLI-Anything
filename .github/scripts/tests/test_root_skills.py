@@ -53,6 +53,21 @@ def _write(path: Path, content: str) -> Path:
     return path
 
 
+def _tree_snapshot(root: Path) -> dict[str, tuple[str, bytes | None]]:
+    if not root.exists():
+        return {}
+    snapshot: dict[str, tuple[str, bytes | None]] = {}
+    for path in sorted(root.rglob("*")):
+        relative = str(path.relative_to(root))
+        if path.is_symlink():
+            snapshot[relative] = ("symlink", str(path.readlink()).encode())
+        elif path.is_dir():
+            snapshot[relative] = ("directory", None)
+        else:
+            snapshot[relative] = ("file", path.read_bytes())
+    return snapshot
+
+
 def _root_skill_asset(skill_dir: Path) -> SkillAsset:
     return SkillAsset(
         asset_id=f"skill:{skill_dir.name}",
@@ -751,6 +766,102 @@ def test_root_skill_sync_fails_before_mutation_without_secure_posix_capabilities
 
     assert not (tmp_path / "skills").exists()
     assert "secure posix dir-fd" in capsys.readouterr().err.lower()
+
+
+def test_root_skill_sync_rejects_unsafe_alias_segments_before_any_mutation(
+    tmp_path, capsys
+):
+    cases = (
+        ("absolute", None),
+        ("empty", ""),
+        ("dot", "."),
+        ("dot-dot", ".."),
+        ("posix-root", "/"),
+        ("parent", "../escape"),
+        ("nested-posix", "nested/escape"),
+        ("nested-windows", "nested\\escape"),
+        ("windows-drive", "C:\\escape"),
+        ("windows-drive-relative", "C:escape"),
+        ("windows-root", "\\escape"),
+    )
+    for index, (label, configured_alias) in enumerate(cases):
+        repo = tmp_path / f"repo-{index}"
+        _fixture_source(repo)
+        outside = tmp_path / f"outside-{index}"
+        sentinel = _write(outside / "sentinel.txt", f"{label} sentinel\n")
+        unsafe_alias = (
+            str(outside / "absolute-target")
+            if configured_alias is None
+            else configured_alias
+        )
+        before = _tree_snapshot(outside)
+        sync = _load_script("sync_root_skills")
+        _configure_sync(sync, repo)
+        sync.RESOURCE_TARGET_ALIASES = {
+            "cli-anything-demo": (unsafe_alias,)
+        }
+
+        assert sync.main() == 1, label
+
+        assert not (repo / "skills").exists(), label
+        assert _tree_snapshot(outside) == before, label
+        assert sentinel.read_text(encoding="utf-8") == f"{label} sentinel\n"
+        assert "invalid" in capsys.readouterr().err.lower(), label
+
+
+def test_root_skill_sync_rejects_nonstandard_canonical_skill_id_before_write(
+    tmp_path, capsys
+):
+    source_dir = _fixture_source(tmp_path)
+    source_dir.parent.rename(source_dir.parent.with_name("Bad"))
+    sync = _load_script("sync_root_skills")
+    _configure_sync(sync, tmp_path)
+
+    assert sync.main() == 1
+
+    assert not (tmp_path / "skills").exists()
+    assert "agent skills" in capsys.readouterr().err.lower()
+
+
+def test_root_skill_sync_rejects_file_prefix_target_collision_before_write(
+    tmp_path, capsys
+):
+    _fixture_source(tmp_path)
+    other_skill = (
+        tmp_path
+        / "other"
+        / "agent-harness"
+        / "cli_anything"
+        / "other"
+        / "skills"
+    )
+    _write(
+        other_skill / "SKILL.md",
+        "---\n"
+        "name: other\n"
+        "description: Use when planning safe other commands.\n"
+        "---\n\n"
+        "# Other\n",
+    )
+    _write(
+        other_skill / "scripts" / "inspect.py" / "child.py",
+        "print('child')\n",
+    )
+    sync = _load_script("sync_root_skills")
+    _configure_sync(sync, tmp_path)
+    assert sync.main() == 0
+    capsys.readouterr()
+    mirror_before = _tree_snapshot(tmp_path / "skills")
+    sync.RESOURCE_TARGET_ALIASES = {
+        "cli-anything-demo": ("cli-anything-collision",),
+        "cli-anything-other": ("cli-anything-collision",),
+    }
+
+    assert sync.main() == 1
+
+    assert not (tmp_path / "skills" / "cli-anything-collision").exists()
+    assert _tree_snapshot(tmp_path / "skills") == mirror_before
+    assert "prefix" in capsys.readouterr().err.lower()
 
 
 def test_root_skill_validation_reports_source_newer_resource_drift(tmp_path, capsys):
