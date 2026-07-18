@@ -22,10 +22,11 @@ from auditlib.build_backend import (
 )
 from auditlib.backend_policy import (
     BackendProbeDefinition,
+    BackendProbePolicy,
     BackendProbePolicyError,
     UnsupportedBackendDefinition,
-    backend_definition_for,
     load_policy_document,
+    validate_backend_policy,
 )
 from auditlib.discovery import (
     HarnessAsset,
@@ -40,10 +41,8 @@ from auditlib.execution import (
     ExecutionPolicy,
     ExecutionResult,
     ProbeSpec,
-    is_sensitive_environment_name,
     redact_command,
     run_checked,
-    secret_environment_values,
 )
 from auditlib.models import (
     AuditReport,
@@ -76,10 +75,6 @@ SAFE_ENVIRONMENT_NAMES = (
 ENTRY_POINT_PATTERN = re.compile(
     r"^([A-Za-z0-9_.-]+)\s*=\s*[A-Za-z_][A-Za-z0-9_.]*:"
     r"[A-Za-z_][A-Za-z0-9_.]*$"
-)
-ENVIRONMENT_LOOKUP_PATTERN = re.compile(
-    r"(?:getenv\(\s*|environ\.get\(\s*|environ\[\s*)"
-    r"[\"']([A-Z][A-Z0-9_]*)[\"']"
 )
 PYTHON_DEPENDENCY_PATTERN = re.compile(
     r"(?i)(?:ModuleNotFoundError|No module named)"
@@ -162,6 +157,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         qualify_duplicate_asset_ids(_discover_assets(repo_root, codex_home, policy))
     )
     harnesses = [asset for asset in assets if isinstance(asset, HarnessAsset)]
+    backend_policy: BackendProbePolicy | None = None
+    backend_policy_error: str | None = None
+    if args.mode == "backend":
+        try:
+            backend_policy = validate_backend_policy(
+                policy,
+                (asset.asset_id for asset in harnesses),
+            )
+        except BackendProbePolicyError as error:
+            backend_policy_error = str(error)
     selected = _selected_harnesses(parser, harnesses, args.select, args.mode)
 
     checks = _static_checks(assets, policy)
@@ -199,14 +204,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         )
     if args.mode == "backend":
-        checks.extend(
-            _backend_checks(
-                selected,
-                policy,
-                timeout,
-                allow_unisolated=args.allow_unisolated_execution,
+        if backend_policy_error is not None:
+            checks.extend(
+                _backend_policy_blocked_checks(
+                    selected,
+                    backend_policy_error,
+                    allow_unisolated=args.allow_unisolated_execution,
+                )
             )
-        )
+        else:
+            assert backend_policy is not None
+            checks.extend(
+                _backend_checks(
+                    selected,
+                    backend_policy,
+                    timeout,
+                    allow_unisolated=args.allow_unisolated_execution,
+                )
+            )
 
     report = AuditReport(assets, checks)
     _write_report(json_out, render_json(report) + "\n")
@@ -850,91 +865,71 @@ def _installed_checks(
     return checks
 
 
+def _backend_policy_blocked_checks(
+    harnesses: Sequence[HarnessAsset],
+    error: str,
+    *,
+    allow_unisolated: bool,
+) -> list[CheckResult]:
+    checks: list[CheckResult] = []
+    context = UNISOLATED_CONTEXT if allow_unisolated else BLOCKED_CONTEXT
+    message = f"complete backend policy validation failed: {error}"
+    for asset in harnesses:
+        checks.append(
+            _blocked(
+                asset,
+                "backend-safety",
+                "backend",
+                message + "; no probe was resolved",
+                execution_context=context,
+                tier=3,
+            )
+        )
+        checks.append(
+            _blocked(
+                asset,
+                "backend-availability",
+                "backend",
+                message + "; no probe executed",
+                execution_context=context,
+                tier=3,
+            )
+        )
+    return checks
+
+
 def _backend_checks(
     harnesses: Sequence[HarnessAsset],
-    policy: Mapping[str, object],
+    policy: BackendProbePolicy,
     timeout: float,
     *,
     allow_unisolated: bool,
 ) -> list[CheckResult]:
     checks: list[CheckResult] = []
-    unsafe_actions = _unsafe_actions(policy)
     for asset in harnesses:
-        package_root = Path(asset.path) / "cli_anything"
-        source_files = sorted(package_root.rglob("*.py"))
-        unsafe = _unsafe_source_action(source_files, unsafe_actions)
-        definition: BackendProbeDefinition | UnsupportedBackendDefinition | None
-        probe_error: str | None = None
-        try:
-            definition = backend_definition_for(policy, asset.asset_id)
-        except BackendProbePolicyError as error:
-            definition = None
-            probe_error = str(error)
-        probe = (
-            definition.to_probe_spec()
-            if isinstance(definition, BackendProbeDefinition)
-            else None
-        )
+        definition = policy.entry_for(asset.asset_id)
         context = UNISOLATED_CONTEXT if allow_unisolated else BLOCKED_CONTEXT
-        secret_values = (
-            secret_environment_values(
-                probe,
-                {
-                    name: os.environ[name]
-                    for name in probe.required_environment
-                    if name in os.environ
-                },
+        checks.append(
+            CheckResult(
+                asset.asset_id,
+                "backend-safety",
+                "backend",
+                Status.PASS,
+                Severity.INFO,
+                True,
+                (
+                    "audit-owned controller does not import or execute "
+                    "selected harness source"
+                ),
+                tier=3,
+                evidence_method="policy-preflight",
+                evidence_summary=(
+                    "backend availability uses only an audit-owned controller probe"
+                ),
+                remediation_hint="No remediation required.",
+                outcome=OutcomeCategory.SUCCESS,
             )
-            if probe is not None
-            else ()
         )
-        if unsafe is not None:
-            checks.append(
-                _blocked(
-                    asset,
-                    "backend-safety",
-                    "backend",
-                    f"backend source contains unsafe action {unsafe}; no probe executed",
-                    command=probe.argv if probe is not None else (),
-                    secret_values=secret_values,
-                    execution_context=context,
-                    tier=3,
-                )
-            )
-            checks.append(
-                _blocked(
-                    asset,
-                    "backend-availability",
-                    "backend",
-                    (
-                        definition.blocked_message
-                        if isinstance(definition, UnsupportedBackendDefinition)
-                        else "static safety preflight refused backend execution"
-                    ),
-                    command=probe.argv if probe is not None else (),
-                    secret_values=secret_values,
-                    execution_context=context,
-                    tier=3,
-                )
-            )
-            continue
-        else:
-            checks.append(
-                CheckResult(
-                    asset.asset_id,
-                    "backend-safety",
-                    "backend",
-                    Status.PASS,
-                    Severity.INFO,
-                    True,
-                    "selected harness has no statically executable unsafe action",
-                    tier=3,
-                    evidence_method="static-preflight",
-                    evidence_summary="no unsafe backend action was found",
-                    remediation_hint="No remediation required.",
-                    outcome=OutcomeCategory.SUCCESS,
-                )
-            )
 
         if isinstance(definition, UnsupportedBackendDefinition):
             checks.append(
@@ -949,50 +944,18 @@ def _backend_checks(
             )
             continue
 
-        if probe is None:
-            source = "\n".join(_read_text(path) for path in source_files)
-            inferred_credentials = sorted(
-                name
-                for name in set(ENVIRONMENT_LOOKUP_PATTERN.findall(source))
-                if is_sensitive_environment_name(name)
-            )
-            message = probe_error or (
-                "no explicit read-only probe (ProbeSpec) is available"
-            )
-            if inferred_credentials:
-                message += "; undeclared credentials: " + ", ".join(
-                    inferred_credentials
-                )
-            checks.append(
-                _blocked(
-                    asset,
-                    "backend-availability",
-                    "backend",
-                    message,
-                    execution_context=context,
-                    tier=3,
-                )
-            )
-            continue
-
-        environment = _execution_environment(
-            {
-                name: os.environ[name]
-                for name in probe.required_environment
-                if name in os.environ
-            }
-        )
+        assert isinstance(definition, BackendProbeDefinition)
+        probe = definition.to_probe_spec()
         execution_policy = ExecutionPolicy()
         if allow_unisolated:
             execution_policy = ExecutionPolicy.unisolated(
                 selected_asset_ids=(asset.asset_id,),
                 allowed_probes=(probe,),
             )
-        assert isinstance(definition, BackendProbeDefinition)
         result = run_checked(
             probe.argv,
             min(timeout, definition.timeout_seconds),
-            environment,
+            _execution_environment(),
             policy=execution_policy,
             probe=probe,
             require_read_only=True,

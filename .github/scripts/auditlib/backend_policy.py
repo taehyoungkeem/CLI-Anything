@@ -19,7 +19,7 @@ from pathlib import Path
 from .execution import MAX_OUTPUT_BYTES, ProbeSpec
 
 
-AUDIT_CONTROLLER_CODE = "print('audit backend executable prerequisite available')"
+AUDIT_CONTROLLER_CODE = "pass"
 MAX_BACKEND_TIMEOUT_SECONDS = 30.0
 
 _PROBE_FIELDS = frozenset(
@@ -32,7 +32,7 @@ _PROBE_FIELDS = frozenset(
         "redact_output",
     }
 )
-_PROBE_KINDS = frozenset({"executable_available", "executable_version"})
+_PROBE_KINDS = frozenset({"executable_available"})
 _UNSUPPORTED_REASON_FIELDS = frozenset({"code", "message", "requirements"})
 _UNSUPPORTED_REASON_CODES = frozenset(
     {
@@ -119,29 +119,18 @@ class BackendProbeDefinition:
     max_output_bytes: int
     redact_output: bool
 
-    def to_probe_spec(self, controller_python: str = sys.executable) -> ProbeSpec:
+    def to_probe_spec(self) -> ProbeSpec:
         """Build the exact authorized argv without importing target packages."""
-        if self.probe_kind == "executable_available":
-            argv = (
-                controller_python,
-                "-I",
-                "-c",
-                AUDIT_CONTROLLER_CODE,
-            )
-            required_executables = (self.executable,)
-        elif self.probe_kind == "executable_version":
-            argv = (self.executable, "--version")
-            required_executables = (self.executable,)
-        else:  # pragma: no cover - construction is closed by validation
+        if self.probe_kind != "executable_available":  # pragma: no cover
             raise BackendProbePolicyError(
                 f"unsupported probe_kind for {self.asset_id}: {self.probe_kind}"
             )
         return ProbeSpec(
             asset_id=self.asset_id,
-            probe_id=f"backend-{self.probe_kind}",
-            argv=argv,
+            probe_id="backend-executable-available",
+            argv=(sys.executable, "-I", "-c", AUDIT_CONTROLLER_CODE),
             read_only=self.read_only,
-            required_executables=required_executables,
+            required_executables=(self.executable,),
         )
 
 
@@ -234,20 +223,6 @@ def validate_backend_policy(
         for asset_id in sorted(known)
     )
     return BackendProbePolicy(entries)
-
-
-def backend_definition_for(
-    policy: Mapping[str, object], asset_id: str
-) -> BackendDefinition:
-    """Validate one selected entry without weakening full coverage validation."""
-    configured = policy.get("backend_probes")
-    if not isinstance(configured, Mapping):
-        raise BackendProbePolicyError("audit policy backend_probes must be an object")
-    if asset_id not in configured:
-        raise BackendProbePolicyError(
-            f"no explicit backend policy entry is available for {asset_id}"
-        )
-    return _validate_entry(asset_id, configured[asset_id])
 
 
 def _validate_entry(asset_id: str, raw_entry: object) -> BackendDefinition:

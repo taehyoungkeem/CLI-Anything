@@ -1284,7 +1284,9 @@ def test_backend_cli_keeps_an_undeclared_probe_blocked(tmp_path):
     checks = json.loads(json_out.read_text(encoding="utf-8"))["checks"]
     backend = next(check for check in checks if check["check_id"] == "backend-availability")
     assert backend["status"] == "BLOCKED"
-    assert "backend policy entry" in backend["message"]
+    assert "complete backend policy validation failed" in backend["message"]
+    assert "missing entries: harness:demo" in backend["message"]
+    assert backend["command"] == []
     assert backend["tier"] == 3
 
 
@@ -1327,7 +1329,7 @@ def test_backend_cli_runs_exact_selected_read_only_probe_when_user_trusted(
     assert backend["status"] == "PASS"
     assert backend["command"][:3] == [sys.executable, "-I", "-c"]
     assert backend["execution_context"] == "unisolated/user-trusted"
-    assert "audit backend executable prerequisite available" in backend["message"]
+    assert "command completed successfully" in backend["message"]
     assert backend["tier"] == 3
     assert backend["duration_seconds"] >= 0
 
@@ -1467,7 +1469,7 @@ def test_backend_probe_requires_read_only_declaration_and_selection(
     assert message in classification.message
 
 
-def test_backend_cli_names_missing_environ_get_credentials(tmp_path):
+def test_backend_cli_does_not_inspect_target_source_for_credentials(tmp_path):
     repo_root = tmp_path / "repo"
     codex_home = tmp_path / "codex"
     harness = _harness(repo_root)
@@ -1493,20 +1495,37 @@ def test_backend_cli_names_missing_environ_get_credentials(tmp_path):
     checks = json.loads(json_out.read_text(encoding="utf-8"))["checks"]
     backend = next(check for check in checks if check["check_id"] == "backend-availability")
     assert backend["status"] == "BLOCKED"
-    assert "DEMO_API_TOKEN" in backend["message"]
+    assert "DEMO_API_TOKEN" not in backend["message"]
 
 
-def test_backend_cli_blocks_unsafe_click_action_declarations(tmp_path):
+def test_backend_cli_controller_probe_ignores_target_command_words(
+    tmp_path, monkeypatch
+):
     repo_root = tmp_path / "repo"
     codex_home = tmp_path / "codex"
     harness = _harness(repo_root)
+    marker = tmp_path / "target-executable-ran"
+    executable = tmp_path / "lldb"
+    _write(
+        executable,
+        f"#!{sys.executable}\n"
+        "from pathlib import Path\n"
+        f"Path({str(marker)!r}).touch()\n",
+    )
+    executable.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
     source = harness / "cli_anything" / "demo" / "demo_cli.py"
     source.write_text(
         source.read_text(encoding="utf-8")
-        + "\n@cli.command('publish')\ndef release():\n    return None\n",
+        + "\n@cli.command('delete')\ndef remove():\n    return None\n",
         encoding="utf-8",
     )
     codex_home.mkdir()
+    policy_path = _policy_file(
+        tmp_path,
+        {"harness:demo": _backend_probe_entry(executable.name)},
+    )
+    monkeypatch.setattr(audit_assets, "POLICY_PATH", policy_path)
     json_out = tmp_path / "audit.json"
     args = _cli_args(
         repo_root,
@@ -1515,14 +1534,25 @@ def test_backend_cli_blocks_unsafe_click_action_declarations(tmp_path):
         json_out,
         tmp_path / "audit.md",
     )
-    args.extend(["--select", "harness:demo"])
+    args.extend(
+        [
+            "--select",
+            "harness:demo",
+            "--allow-unisolated-execution",
+        ]
+    )
 
-    audit_main(args)
+    assert audit_main(args) == 0
 
     checks = json.loads(json_out.read_text(encoding="utf-8"))["checks"]
     safety = next(check for check in checks if check["check_id"] == "backend-safety")
-    assert safety["status"] == "BLOCKED"
-    assert "unsafe action publish" in safety["message"]
+    availability = next(
+        check for check in checks if check["check_id"] == "backend-availability"
+    )
+    assert safety["status"] == "PASS"
+    assert availability["status"] == "PASS"
+    assert availability["command"][:3] == [sys.executable, "-I", "-c"]
+    assert not marker.exists()
 
 
 def test_backend_policy_rejects_secret_bearing_argv_without_reporting_it(

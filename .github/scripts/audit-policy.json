@@ -563,12 +563,15 @@
       "redact_output": true
     },
     "harness:unrealinsights": {
-      "probe_kind": "executable_available",
-      "executable": "UnrealInsights.exe",
-      "read_only": true,
-      "timeout_seconds": 5,
-      "max_output_bytes": 8192,
-      "redact_output": true
+      "unsupported_reason": {
+        "code": "platform-specific-installation",
+        "message": "The harness resolves Unreal Insights from an explicit environment path or Unreal Engine root, and audit policy does not read those values or search arbitrary roots.",
+        "requirements": [
+          {"kind": "platform", "name": "Windows"},
+          {"kind": "environment", "name": "UNREALINSIGHTS_EXE"},
+          {"kind": "path", "name": "Unreal Engine root"}
+        ]
+      }
     },
     "harness:videocaptioner": {
       "probe_kind": "executable_available",

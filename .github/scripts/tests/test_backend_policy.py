@@ -124,6 +124,26 @@ def test_repository_policy_exactly_covers_discovered_harness_ids():
     )
 
 
+def test_unrealinsights_uses_explicit_unsupported_prerequisites():
+    document = load_policy_document(POLICY_PATH)
+    discovered_ids = tuple(
+        asset.asset_id for asset in discover_harnesses(REPO_ROOT)
+    )
+    definition = validate_backend_policy(document, discovered_ids).entry_for(
+        "harness:unrealinsights"
+    )
+
+    assert isinstance(definition, UnsupportedBackendDefinition)
+    assert definition.unsupported_reason.code == "platform-specific-installation"
+    assert {
+        (requirement.kind, requirement.name)
+        for requirement in definition.unsupported_reason.requirements
+    } >= {
+        ("environment", "UNREALINSIGHTS_EXE"),
+        ("path", "Unreal Engine root"),
+    }
+
+
 @pytest.mark.parametrize(
     ("entries", "known_ids", "fragment"),
     [
@@ -239,7 +259,16 @@ def test_available_executable_passes_without_invoking_target(tmp_path):
     assert result.command[0] == sys.executable
     assert result.command[1:3] == ("-I", "-c")
     assert result.command[3] == AUDIT_CONTROLLER_CODE
+    assert AUDIT_CONTROLLER_CODE == "pass"
     assert not marker.exists()
+
+
+def test_audit_controller_python_cannot_be_overridden():
+    definition = _validated_single(_probe_entry("demo-tool"))
+    assert isinstance(definition, BackendProbeDefinition)
+
+    with pytest.raises(TypeError):
+        definition.to_probe_spec("caller-controlled-python")
 
 
 def test_missing_executable_is_structured_blocked(tmp_path):
@@ -253,32 +282,94 @@ def test_missing_executable_is_structured_blocked(tmp_path):
     assert "executables not available: missing-demo-tool" in result.message
 
 
-@pytest.mark.parametrize(
-    ("body", "timeout", "message"),
-    [
-        ("import sys; sys.exit(7)", 2, "command exited with code 7"),
-        ("import time; time.sleep(1)", 0.05, "command timed out"),
-    ],
-)
-def test_genuine_exact_version_probe_failure_is_fail(
-    tmp_path, body, timeout, message
-):
-    executable = tmp_path / "safe-version-tool"
-    _write_executable(executable, body)
-    definition = _validated_single(
-        _probe_entry(
-            executable.name,
-            probe_kind="executable_version",
-            timeout_seconds=timeout,
+def test_executable_version_probe_kind_is_rejected():
+    with pytest.raises(BackendProbePolicyError, match="unsupported probe_kind"):
+        _validated_single(
+            _probe_entry("safe-version-tool", probe_kind="executable_version")
         )
+
+
+def test_main_blocks_selected_probe_when_policy_has_missing_and_extra_entries(
+    tmp_path, monkeypatch
+):
+    document = load_policy_document(POLICY_PATH)
+    entries = document["backend_probes"]
+    assert isinstance(entries, dict)
+    replacement = entries.pop("harness:3MF")
+    entries["harness:ghost"] = replacement
+    policy_path = tmp_path / "audit-policy.json"
+    policy_path.write_text(json.dumps(document), encoding="utf-8")
+    monkeypatch.setattr(audit_assets, "POLICY_PATH", policy_path)
+    codex_home = tmp_path / "codex"
+    codex_home.mkdir()
+    json_out = tmp_path / "audit.json"
+
+    audit_assets.main(
+        [
+            "--repo-root",
+            str(REPO_ROOT),
+            "--codex-home",
+            str(codex_home),
+            "--mode",
+            "backend",
+            "--select",
+            "harness:QGIS",
+            "--json-out",
+            str(json_out),
+            "--markdown-out",
+            str(tmp_path / "audit.md"),
+        ]
     )
-    assert isinstance(definition, BackendProbeDefinition)
 
-    result = _run_definition(definition, path=str(tmp_path))
+    checks = json.loads(json_out.read_text(encoding="utf-8"))["checks"]
+    availability = next(
+        check for check in checks if check["check_id"] == "backend-availability"
+    )
+    assert availability["status"] == "BLOCKED"
+    assert availability["command"] == []
+    assert "missing entries: harness:3MF" in availability["message"]
+    assert "unknown entries: harness:ghost" in availability["message"]
 
-    assert result.status is Status.FAIL
-    assert result.started is True
-    assert message in result.message
+
+def test_main_blocks_selected_probe_for_malformed_unselected_entry(
+    tmp_path, monkeypatch
+):
+    document = load_policy_document(POLICY_PATH)
+    entries = document["backend_probes"]
+    assert isinstance(entries, dict)
+    entries["harness:3MF"] = {"probe_kind": "executable_available"}
+    policy_path = tmp_path / "audit-policy.json"
+    policy_path.write_text(json.dumps(document), encoding="utf-8")
+    monkeypatch.setattr(audit_assets, "POLICY_PATH", policy_path)
+    codex_home = tmp_path / "codex"
+    codex_home.mkdir()
+    json_out = tmp_path / "audit.json"
+
+    audit_assets.main(
+        [
+            "--repo-root",
+            str(REPO_ROOT),
+            "--codex-home",
+            str(codex_home),
+            "--mode",
+            "backend",
+            "--select",
+            "harness:QGIS",
+            "--allow-unisolated-execution",
+            "--json-out",
+            str(json_out),
+            "--markdown-out",
+            str(tmp_path / "audit.md"),
+        ]
+    )
+
+    checks = json.loads(json_out.read_text(encoding="utf-8"))["checks"]
+    availability = next(
+        check for check in checks if check["check_id"] == "backend-availability"
+    )
+    assert availability["status"] == "BLOCKED"
+    assert availability["command"] == []
+    assert "harness:3MF is missing fields" in availability["message"]
 
 
 def test_unsupported_backend_is_an_explicit_nonexecuting_blocker():
@@ -344,10 +435,11 @@ def test_backend_tier_runs_validated_policy_probe_with_tier_three(
         },
         "unsafe_actions": [],
     }
+    validated_policy = validate_backend_policy(policy, (asset.asset_id,))
 
     checks = audit_assets._backend_checks(
         (asset,),
-        policy,
+        validated_policy,
         120,
         allow_unisolated=True,
     )
@@ -372,10 +464,11 @@ def test_backend_tier_reports_structured_unsupported_blocker(tmp_path):
         },
         "unsafe_actions": [],
     }
+    validated_policy = validate_backend_policy(policy, (asset.asset_id,))
 
     checks = audit_assets._backend_checks(
         (asset,),
-        policy,
+        validated_policy,
         120,
         allow_unisolated=True,
     )
