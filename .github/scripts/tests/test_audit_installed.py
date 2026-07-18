@@ -553,10 +553,18 @@ def test_installed_tier_uses_hash_locked_wheelhouse_and_reaches_real_help(
         "installed-console-command": True,
     }
     assert all(check["outcome"] == "success" for check in installed.values())
-    assert all(check["tier"] == 2 for check in installed.values())
+    assert installed["installed-tests"]["tier"] == 3
     assert all(
-        check["duration_seconds"] is not None for check in installed.values()
+        check["tier"] == 2
+        for check_id, check in installed.items()
+        if check_id != "installed-tests"
     )
+    missing_duration = sorted(
+        check_id
+        for check_id, check in installed.items()
+        if check["duration_seconds"] is None
+    )
+    assert missing_duration == []
     assert "127.0.0.1:1" not in report_text
 
 

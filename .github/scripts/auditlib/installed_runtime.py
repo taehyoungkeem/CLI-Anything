@@ -775,6 +775,10 @@ def _installed_pass(
         message,
         execution_context=execution_context,
         tier=tier,
+        duration_seconds=0.0,
+        evidence_method="applicability-check",
+        evidence_summary=message,
+        remediation_hint="No remediation required.",
         outcome=OutcomeCategory.SUCCESS,
     )
 
@@ -869,6 +873,13 @@ def run_installed_checks(
                 ),
                 execution_context=UNISOLATED_CONTEXT,
                 tier=2,
+                duration_seconds=0.0,
+                evidence_method="wheelhouse-preflight",
+                evidence_summary=(
+                    f"validated {build_backend_provision.lock.name}=="
+                    f"{build_backend_provision.lock.version}"
+                ),
+                remediation_hint="No remediation required.",
                 outcome=OutcomeCategory.SUCCESS,
             )
         )
