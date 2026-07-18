@@ -11,7 +11,12 @@ from auditlib.discovery import (
     discover_skills,
     hash_tree,
 )
-from auditlib.models import Severity, Status, qualify_duplicate_asset_ids
+from auditlib.models import (
+    CheckResult,
+    Severity,
+    Status,
+    qualify_duplicate_asset_ids,
+)
 from auditlib.validation import (
     infer_harness_capabilities,
     validate_inventory,
@@ -429,8 +434,72 @@ def test_harness_tier1_root_swap_after_scan_matches_safe_snapshot(
 
     assert injected is True
     assert outside_opens == []
+    for result in results:
+        path_bearing_values = (
+            result.message,
+            result.evidence_summary or "",
+            result.remediation_hint or "",
+            result.execution_context or "",
+            *result.command,
+        )
+        assert all("audit-tier1-" not in value for value in path_bearing_values)
     assert results == baseline
     assert all("audit-tier1-" not in str(result.to_dict()) for result in results)
+
+
+def test_snapshot_result_remap_covers_structured_fields_without_hiding_other_tmp_paths(
+):
+    temporary_root = "/private/tmp/audit-tier1-exact"
+    snapshot_root = f"{temporary_root}/asset/demo"
+    original_root = "/repository/cli-anything-demo"
+    unrelated_tmp = "/tmp/user-owned-evidence"
+    outcome = validation._SnapshotOutcome(
+        asset=None,
+        mappings=(
+            (snapshot_root, original_root),
+            (temporary_root, "<asset-snapshot>"),
+        ),
+        temporary_root=temporary_root,
+    )
+    result = CheckResult(
+        asset_id="harness:demo",
+        check_id="snapshot-paths",
+        profile="cli-anything-harness",
+        status=Status.FAIL,
+        severity=Severity.ERROR,
+        required=True,
+        message=f"message {snapshot_root}/setup.py and {unrelated_tmp}",
+        command=("python", f"{snapshot_root}/cli.py", unrelated_tmp),
+        execution_context=(
+            f"context {temporary_root}/runtime and {unrelated_tmp}"
+        ),
+        evidence_summary=f"summary {snapshot_root}/README.md and {unrelated_tmp}",
+        remediation_hint=(
+            f"repair {temporary_root}/dependency and keep {unrelated_tmp}"
+        ),
+    )
+
+    [remapped] = validation._remap_snapshot_results([result], outcome)
+
+    path_bearing_values = (
+        remapped.message,
+        remapped.evidence_summary or "",
+        remapped.remediation_hint or "",
+        remapped.execution_context or "",
+        *remapped.command,
+    )
+    assert all(temporary_root not in value for value in path_bearing_values)
+    assert all("audit-tier1-" not in value for value in path_bearing_values)
+    assert unrelated_tmp in remapped.message
+    assert unrelated_tmp in (remapped.evidence_summary or "")
+    assert unrelated_tmp in (remapped.remediation_hint or "")
+    assert unrelated_tmp in (remapped.execution_context or "")
+    assert remapped.command[-1] == unrelated_tmp
+    assert original_root in remapped.message
+    assert original_root in (remapped.evidence_summary or "")
+    assert "<asset-snapshot>/runtime" in (remapped.execution_context or "")
+    assert "<asset-snapshot>/dependency" in (remapped.remediation_hint or "")
+    assert remapped.command[1] == f"{original_root}/cli.py"
 
 
 def test_skill_tier1_non_regular_entry_blocks_fixed_matrix(tmp_path):

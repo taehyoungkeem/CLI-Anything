@@ -871,8 +871,6 @@ def _remap_snapshot_results(
             return None
         for snapshot_path, original_path in mappings:
             value = value.replace(snapshot_path, original_path)
-        if outcome.temporary_root:
-            value = value.replace(outcome.temporary_root, "<asset-snapshot>")
         return value
 
     return [
@@ -881,6 +879,8 @@ def _remap_snapshot_results(
             message=remap(result.message) or "",
             command=tuple(remap(part) or "" for part in result.command),
             execution_context=remap(result.execution_context),
+            evidence_summary=remap(result.evidence_summary),
+            remediation_hint=remap(result.remediation_hint),
         )
         for result in results
     ]
