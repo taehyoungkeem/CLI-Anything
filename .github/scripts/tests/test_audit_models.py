@@ -100,6 +100,99 @@ def test_legacy_check_result_constructor_keeps_optional_outcome_none():
     assert check.to_dict()["outcome"] is None
 
 
+def test_operational_check_schema_round_trips_with_asset_owner_and_evidence():
+    check = CheckResult(
+        "harness:a",
+        "offline-compile",
+        "offline",
+        Status.PASS,
+        Severity.INFO,
+        True,
+        "compiled successfully",
+        command=("python", "-m", "compileall"),
+        execution_context="unisolated/user-trusted",
+        tier=2,
+        duration_seconds=0.125,
+        evidence_method="subprocess",
+        evidence_summary="exit code 0; package compiled",
+        remediation_hint="No remediation required.",
+        outcome=OutcomeCategory.SUCCESS,
+    )
+    report = AuditReport(
+        assets=[Asset("harness:a", "harness", "/tmp/a", "repository")],
+        checks=[check],
+    )
+
+    payload = report.to_dict()["checks"][0]
+
+    assert payload["owner"] == "repository"
+    assert payload["tier"] == 2
+    assert payload["duration_seconds"] == 0.125
+    assert payload["evidence_method"] == "subprocess"
+    assert payload["evidence_summary"] == "exit code 0; package compiled"
+    assert payload["remediation_hint"] == "No remediation required."
+    assert CheckResult.from_dict(payload).to_dict() == payload
+
+
+def test_legacy_check_rows_receive_structured_defaults_in_a_report():
+    report = AuditReport(
+        assets=[Asset("skill:a", "skill", "/tmp/a", "personal")],
+        checks=[
+            CheckResult(
+                "skill:a",
+                "schema",
+                "agent-skills-standard",
+                Status.FAIL,
+                Severity.ERROR,
+                True,
+                "frontmatter is invalid",
+                tier=1,
+            )
+        ],
+    )
+
+    payload = report.to_dict()["checks"][0]
+
+    assert payload["owner"] == "personal"
+    assert payload["duration_seconds"] is None
+    assert payload["evidence_method"] == "static-analysis"
+    assert payload["evidence_summary"] == "frontmatter is invalid"
+    assert payload["remediation_hint"]
+
+
+def test_markdown_structured_evidence_normalises_ephemeral_audit_paths():
+    def rendered(temp_root: str) -> str:
+        check = CheckResult(
+            "harness:a",
+            "offline-tests",
+            "offline",
+            Status.FAIL,
+            Severity.ERROR,
+            True,
+            f"tests failed in {temp_root}/pycache-0",
+            command=("python", "-m", "pytest", f"{temp_root}/tests/test_core.py"),
+            tier=3,
+            duration_seconds=0.2,
+            evidence_method="subprocess",
+            evidence_summary=f"pytest failed in {temp_root}/pycache-0",
+            remediation_hint="Fix the failing test and rerun the audit.",
+        )
+        return render_markdown(
+            AuditReport(
+                [Asset("harness:a", "harness", "/repo/a", "repository")],
+                [check],
+            )
+        )
+
+    first = rendered("/tmp/audit-assets-offline-one")
+    second = rendered("/private/var/tmp/audit-assets-offline-two")
+
+    assert first == second
+    assert "<audit-temp>" in first
+    assert "evidence=subprocess" in first
+    assert "remediation=Fix the failing test" in first
+
+
 def test_json_is_stable_regardless_of_input_order():
     a = Asset("skill:a", "skill", "/tmp/a", "personal")
     b = Asset("skill:b", "skill", "/tmp/b", "personal")

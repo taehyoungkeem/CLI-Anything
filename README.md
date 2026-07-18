@@ -1679,6 +1679,32 @@ The audit validates the pinned wheel once, installs it into each fresh harness
 venv with `--no-index --no-deps`, and keeps editable installs on
 `--no-index --no-deps --no-build-isolation`. It never downloads a build backend.
 
+### Audit result schema and CI baseline
+
+Every JSON `checks` row includes the asset `owner`, operational `tier`,
+`duration_seconds`, `evidence_method`, `evidence_summary`, and
+`remediation_hint`, alongside status, severity, command, execution context, and
+outcome. Tier 0 is inventory integrity, Tier 1 is static validation, Tier 2 is
+offline compile/import smoke or installed environment/build/install/help, and
+Tier 3 is offline/installed tests or a real backend probe. A missing Python
+dependency, external executable, or build backend is `BLOCKED`; a command or
+test that actually runs and fails remains `FAIL`.
+
+The static CI audit may exit 1 for known required findings. CI still uploads
+both reports and passes that exit code to the committed repository-only
+baseline comparator; it fails on a new required finding, inventory or baseline
+fingerprint drift, an inconsistent exit code, or an audit-tool crash. Resolved
+findings are allowed. After an intentional repository inventory change, or an
+explicitly reviewed baseline update, regenerate the compact fingerprint from a
+fresh static report:
+
+```bash
+python3 .github/scripts/audit_baseline.py generate \
+  --report audit-artifacts/audit.json \
+  --repo-root . \
+  --output .github/scripts/audit-static-baseline.json
+```
+
 ---
 
 ## 🤝 Contributing

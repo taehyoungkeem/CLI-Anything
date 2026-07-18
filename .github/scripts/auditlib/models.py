@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Sequence
+from typing import Mapping, Sequence
 
 
 class Status(str, Enum):
@@ -34,6 +34,7 @@ class OutcomeCategory(str, Enum):
     MISSING_EXTERNAL_EXECUTABLE = "missing-external-executable"
     UNSAFE_SOURCE = "unsafe-source"
     TIMEOUT = "timeout"
+    DESCENDANT_PROCESS_LEAK = "descendant-process-leak"
     EXECUTION_FAILURE = "execution-failure"
     NOT_APPLICABLE = "not-applicable"
 
@@ -84,9 +85,39 @@ class CheckResult:
     execution_context: str | None = None
     tier: int | None = field(default=None, kw_only=True)
     outcome: OutcomeCategory | None = field(default=None, kw_only=True)
+    owner: str | None = field(default=None, kw_only=True)
+    duration_seconds: float | None = field(default=None, kw_only=True)
+    evidence_method: str | None = field(default=None, kw_only=True)
+    evidence_summary: str | None = field(default=None, kw_only=True)
+    remediation_hint: str | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "command", tuple(str(part) for part in self.command))
+        if self.duration_seconds is not None:
+            duration = float(self.duration_seconds)
+            if duration < 0:
+                raise ValueError("duration_seconds must not be negative")
+            object.__setattr__(self, "duration_seconds", duration)
+        if not self.evidence_method:
+            if self.tier in {0, 1}:
+                method = "static-analysis"
+            elif self.command:
+                method = "subprocess"
+            elif self.execution_context:
+                method = "execution-policy"
+            else:
+                method = "reported-message"
+            object.__setattr__(self, "evidence_method", method)
+        if not self.evidence_summary:
+            object.__setattr__(self, "evidence_summary", self.message)
+        if not self.remediation_hint:
+            if self.status in {Status.PASS, Status.NOT_APPLICABLE}:
+                remediation = "No remediation required."
+            elif self.status is Status.BLOCKED:
+                remediation = "Satisfy the reported prerequisite and rerun this check."
+            else:
+                remediation = "Correct the reported condition and rerun this check."
+            object.__setattr__(self, "remediation_hint", remediation)
 
     def to_dict(self) -> dict[str, object]:
         """Return a JSON-ready representation with stable key order."""
@@ -94,15 +125,67 @@ class CheckResult:
             "asset_id": self.asset_id,
             "check_id": self.check_id,
             "command": list(self.command),
+            "duration_seconds": self.duration_seconds,
+            "evidence_method": self.evidence_method,
+            "evidence_summary": self.evidence_summary,
             "execution_context": self.execution_context,
             "message": self.message,
             "outcome": self.outcome.value if self.outcome is not None else None,
+            "owner": self.owner,
             "profile": self.profile,
+            "remediation_hint": self.remediation_hint,
             "required": self.required,
             "severity": self.severity.value,
             "status": self.status.value,
             "tier": self.tier,
         }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> "CheckResult":
+        """Rebuild a check row, including legacy rows without new evidence fields."""
+        raw_outcome = payload.get("outcome")
+        return cls(
+            asset_id=str(payload["asset_id"]),
+            check_id=str(payload["check_id"]),
+            profile=str(payload["profile"]),
+            status=Status(str(payload["status"])),
+            severity=Severity(str(payload["severity"])),
+            required=bool(payload["required"]),
+            message=str(payload["message"]),
+            command=tuple(str(part) for part in payload.get("command", ())),
+            execution_context=(
+                None
+                if payload.get("execution_context") is None
+                else str(payload["execution_context"])
+            ),
+            tier=(None if payload.get("tier") is None else int(payload["tier"])),
+            outcome=(
+                None
+                if raw_outcome is None
+                else OutcomeCategory(str(raw_outcome))
+            ),
+            owner=(None if payload.get("owner") is None else str(payload["owner"])),
+            duration_seconds=(
+                None
+                if payload.get("duration_seconds") is None
+                else float(payload["duration_seconds"])
+            ),
+            evidence_method=(
+                None
+                if payload.get("evidence_method") is None
+                else str(payload["evidence_method"])
+            ),
+            evidence_summary=(
+                None
+                if payload.get("evidence_summary") is None
+                else str(payload["evidence_summary"])
+            ),
+            remediation_hint=(
+                None
+                if payload.get("remediation_hint") is None
+                else str(payload["remediation_hint"])
+            ),
+        )
 
 
 def qualify_duplicate_asset_ids(assets: Sequence[Asset]) -> tuple[Asset, ...]:
@@ -164,9 +247,17 @@ class AuditReport:
             )
             for logical_id in collisions
         }
+        owners = {asset.asset_id: asset.owner for asset in assets}
         for check in self.checks:
             targets = duplicate_targets.get(check.asset_id, (check.asset_id,))
-            checks.extend(replace(check, asset_id=target) for target in targets)
+            checks.extend(
+                replace(
+                    check,
+                    asset_id=target,
+                    owner=check.owner or owners.get(target, "audit"),
+                )
+                for target in targets
+            )
 
         existing_identity_checks = {
             check.asset_id
@@ -188,6 +279,7 @@ class AuditReport:
                         True,
                         f"Duplicate logical ID {logical_id!r}: {evidence}",
                         tier=0,
+                        owner=owners.get(target_id, "audit"),
                     )
                 )
 
@@ -230,6 +322,15 @@ class AuditReport:
                 check.execution_context or "",
                 check.tier if check.tier is not None else 99,
                 check.outcome.value if check.outcome is not None else "",
+                check.owner or "",
+                (
+                    check.duration_seconds
+                    if check.duration_seconds is not None
+                    else -1.0
+                ),
+                check.evidence_method or "",
+                check.evidence_summary or "",
+                check.remediation_hint or "",
             ),
         )
         return {

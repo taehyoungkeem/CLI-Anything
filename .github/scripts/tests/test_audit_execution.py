@@ -14,7 +14,14 @@ from auditlib.execution import (
     classify_backend,
     run_checked,
 )
-from auditlib.models import Asset, AuditReport, CheckResult, Severity, Status
+from auditlib.models import (
+    Asset,
+    AuditReport,
+    CheckResult,
+    OutcomeCategory,
+    Severity,
+    Status,
+)
 from auditlib.reporting import render_json, render_markdown
 
 
@@ -674,6 +681,54 @@ def test_timeout_kills_grandchild_process_group_before_marker_write(tmp_path):
     assert not marker.exists()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+def test_successful_leader_with_live_descendant_is_cleaned_before_return(tmp_path):
+    child_pid = tmp_path / "child.pid"
+    release = tmp_path / "release-child"
+    late_marker = tmp_path / "descendant-wrote-after-return"
+    child = (
+        "import os,sys; from pathlib import Path; "
+        "pid,release,late=map(Path,sys.argv[1:]); "
+        "pid.write_text(str(os.getpid())); "
+        "exec(\"while not release.exists():\\n pass\"); "
+        "late.write_text('survived')"
+    )
+    leader = (
+        "import subprocess,sys; from pathlib import Path; "
+        "subprocess.Popen([sys.executable, '-c', sys.argv[1], "
+        "sys.argv[2], sys.argv[3], sys.argv[4]]); "
+        "pid=Path(sys.argv[2]); "
+        "exec(\"while not pid.exists():\\n pass\")"
+    )
+    command = [
+        sys.executable,
+        "-c",
+        leader,
+        child,
+        str(child_pid),
+        str(release),
+        str(late_marker),
+    ]
+
+    result = _run_allowed(command, timeout=2)
+
+    assert child_pid.exists()
+    assert result.status is Status.FAIL
+    assert result.outcome is OutcomeCategory.DESCENDANT_PROCESS_LEAK
+    assert "descendant" in result.message
+    descendant_pid = int(child_pid.read_text(encoding="utf-8"))
+    deadline = time.monotonic() + 1
+    while time.monotonic() < deadline:
+        try:
+            os.kill(descendant_pid, 0)
+        except ProcessLookupError:
+            break
+    else:
+        pytest.fail("descendant process still exists after run_checked returned")
+    release.touch()
+    assert not late_marker.exists()
+
+
 def test_dual_noisy_streams_are_drained_without_deadlock_and_bounded():
     command = [
         sys.executable,
@@ -770,6 +825,21 @@ def test_static_cli_audits_assets_and_writes_deterministic_reports(tmp_path):
     payload = json.loads(first_json.read_text(encoding="utf-8"))
     assert first_exit == second_exit == 0
     assert [asset["asset_id"] for asset in payload["assets"]] == ["skill:demo"]
+    for check in payload["checks"]:
+        assert {
+            "owner",
+            "tier",
+            "duration_seconds",
+            "evidence_method",
+            "evidence_summary",
+            "remediation_hint",
+        } <= check.keys()
+        assert check["owner"] == "repository"
+        assert check["tier"] in {0, 1}
+        assert check["duration_seconds"] is None
+        assert check["evidence_method"] == "static-analysis"
+        assert check["evidence_summary"]
+        assert check["remediation_hint"]
     assert first_json.read_bytes() == second_json.read_bytes()
     assert first_markdown.read_bytes() == second_markdown.read_bytes()
 
@@ -977,6 +1047,42 @@ def test_explicit_unisolated_offline_checks_are_labeled_and_structured(tmp_path)
         "-m",
         "compileall",
     ]
+    assert checks["offline-compile"]["tier"] == 2
+    assert checks["offline-tests"]["tier"] == 3
+    assert checks["offline-compile"]["duration_seconds"] >= 0
+    assert checks["offline-tests"]["duration_seconds"] >= 0
+    assert checks["offline-compile"]["evidence_method"] == "subprocess"
+
+
+def test_missing_offline_python_dependency_is_blocked_not_failed(tmp_path):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    harness = _harness(repo_root)
+    _write(
+        harness / "cli_anything" / "demo" / "tests" / "test_core.py",
+        "import audit_fixture_dependency_that_is_not_installed\n",
+    )
+    codex_home.mkdir()
+    json_out = tmp_path / "audit.json"
+    args = _cli_args(
+        repo_root,
+        codex_home,
+        "offline",
+        json_out,
+        tmp_path / "audit.md",
+    )
+    args.extend(
+        ["--select", "harness:demo", "--allow-unisolated-execution"]
+    )
+
+    audit_main(args)
+
+    checks = json.loads(json_out.read_text(encoding="utf-8"))["checks"]
+    offline = next(check for check in checks if check["check_id"] == "offline-tests")
+    assert offline["status"] == "BLOCKED"
+    assert offline["severity"] == "WARNING"
+    assert offline["outcome"] == "missing-runtime-python-dependency"
+    assert offline["tier"] == 3
 
 
 def test_started_offline_failure_is_not_downgraded_to_blocked(tmp_path):
@@ -1113,6 +1219,8 @@ def test_backend_cli_runs_exact_selected_read_only_probe_when_user_trusted(
     assert backend["command"] == command
     assert backend["execution_context"] == "unisolated/user-trusted"
     assert "backend-ready" in backend["message"]
+    assert backend["tier"] == 3
+    assert backend["duration_seconds"] >= 0
 
 
 def test_declared_backend_probe_stays_blocked_without_execution_opt_in(
@@ -1551,6 +1659,11 @@ def test_ci_runs_audit_tests_and_always_uploads_static_reports():
     assert "continue-on-error" not in text
     assert "--mode static" in text
     assert "--allow-unisolated-execution" not in text
+    assert "set +e" in text
+    assert "audit_status=$?" in text
+    assert "audit_baseline.py compare" in text
+    assert "audit-static-baseline.json" in text
+    assert '--audit-exit "${audit_status}"' in text
     assert "if: always()" in text
     assert "actions/upload-artifact@v4" in text
 

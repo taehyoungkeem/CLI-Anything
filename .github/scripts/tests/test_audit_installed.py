@@ -287,7 +287,7 @@ def _audit_after_backend_mutation(
     return installed, setup_marker
 
 
-def test_installed_tier_fails_closed_once_when_wheelhouse_is_missing(
+def test_missing_wheelhouse_keeps_global_and_target_blockers_without_installed_run(
     tmp_path, monkeypatch
 ):
     repo_root = tmp_path / "repo"
@@ -296,11 +296,11 @@ def test_installed_tier_fails_closed_once_when_wheelhouse_is_missing(
     codex_home.mkdir()
     spawn_marker = tmp_path / "spawned"
 
-    def unexpected_spawn(*args, **kwargs):
+    def unexpected_installed_checks(*args, **kwargs):
         spawn_marker.touch()
-        raise OSError("must not spawn")
+        raise AssertionError("installed checks must not run")
 
-    monkeypatch.setattr("auditlib.execution.subprocess.Popen", unexpected_spawn)
+    monkeypatch.setattr(audit_assets, "_installed_checks", unexpected_installed_checks)
     json_out = tmp_path / "audit.json"
 
     audit_main(
@@ -312,12 +312,63 @@ def test_installed_tier_fails_closed_once_when_wheelhouse_is_missing(
         for check in json.loads(json_out.read_text(encoding="utf-8"))["checks"]
         if check["profile"] == "installed"
     ]
-    assert len(installed) == 1
-    assert installed[0]["check_id"] == "installed-build-backend-preflight"
-    assert installed[0]["status"] == "BLOCKED"
-    assert installed[0]["outcome"] == "missing-build-backend"
-    assert "--build-backend-wheelhouse" in installed[0]["message"]
+    assert len(installed) == 5
+    assert {check["status"] for check in installed} == {"BLOCKED"}
+    assert {check["outcome"] for check in installed} == {"missing-build-backend"}
+    assert any(
+        check["check_id"] == "installed-build-backend-preflight"
+        and "--build-backend-wheelhouse" in check["message"]
+        for check in installed
+    )
     assert not spawn_marker.exists()
+
+
+def test_installed_preflight_failure_keeps_offline_and_target_blocker_rows(
+    tmp_path,
+):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    _minimal_harness(repo_root)
+    codex_home.mkdir()
+    json_out = tmp_path / "audit.json"
+
+    audit_main(_cli_args(repo_root, codex_home, json_out, tmp_path / "audit.md"))
+
+    checks = json.loads(json_out.read_text(encoding="utf-8"))["checks"]
+    offline = {
+        check["check_id"]: check
+        for check in checks
+        if check["asset_id"] == "harness:demo" and check["profile"] == "offline"
+    }
+    installed = {
+        check["check_id"]: check
+        for check in checks
+        if check["asset_id"] == "harness:demo" and check["profile"] == "installed"
+    }
+    preflight = next(
+        check
+        for check in checks
+        if check["asset_id"] == "audit:installed-tier"
+        and check["check_id"] == "installed-build-backend-preflight"
+    )
+
+    assert set(offline) == {"offline-compile", "offline-tests"}
+    assert offline["offline-compile"]["status"] == "PASS"
+    assert set(installed) == {
+        "installed-environment",
+        "installed-build-backend",
+        "editable-install",
+        "installed-console-command",
+    }
+    assert all(check["status"] == "BLOCKED" for check in installed.values())
+    assert all(check["tier"] == 2 for check in installed.values())
+    assert all(
+        check["outcome"] == "missing-build-backend"
+        for check in installed.values()
+    )
+    assert preflight["status"] == "BLOCKED"
+    assert preflight["owner"] == "audit"
+    assert preflight["tier"] == 2
 
 
 def test_installed_tier_rejects_wrong_wheel_hash_before_spawn(
@@ -345,11 +396,11 @@ def test_installed_tier_rejects_wrong_wheel_hash_before_spawn(
     )
     spawn_marker = tmp_path / "spawned"
 
-    def unexpected_spawn(*args, **kwargs):
+    def unexpected_installed_checks(*args, **kwargs):
         spawn_marker.touch()
-        raise OSError("must not spawn")
+        raise AssertionError("installed checks must not run")
 
-    monkeypatch.setattr("auditlib.execution.subprocess.Popen", unexpected_spawn)
+    monkeypatch.setattr(audit_assets, "_installed_checks", unexpected_installed_checks)
     json_out = tmp_path / "audit.json"
     args = _cli_args(repo_root, codex_home, json_out, tmp_path / "audit.md")
     args.extend(["--build-backend-wheelhouse", str(wheelhouse)])
@@ -361,9 +412,9 @@ def test_installed_tier_rejects_wrong_wheel_hash_before_spawn(
         for check in json.loads(json_out.read_text(encoding="utf-8"))["checks"]
         if check["profile"] == "installed"
     ]
-    assert len(installed) == 1
-    assert installed[0]["outcome"] == "missing-build-backend"
-    assert "sha256 mismatch" in installed[0]["message"]
+    assert len(installed) == 5
+    assert {check["outcome"] for check in installed} == {"missing-build-backend"}
+    assert any("sha256 mismatch" in check["message"] for check in installed)
     assert not spawn_marker.exists()
 
 
@@ -390,11 +441,11 @@ def test_installed_tier_rejects_missing_secure_dir_fd_before_spawn(
     )
     spawn_marker = tmp_path / "spawned"
 
-    def unexpected_spawn(*args, **kwargs):
+    def unexpected_installed_checks(*args, **kwargs):
         spawn_marker.touch()
-        raise OSError("must not spawn")
+        raise AssertionError("installed checks must not run")
 
-    monkeypatch.setattr("auditlib.execution.subprocess.Popen", unexpected_spawn)
+    monkeypatch.setattr(audit_assets, "_installed_checks", unexpected_installed_checks)
     json_out = tmp_path / "audit.json"
     args = _cli_args(repo_root, codex_home, json_out, tmp_path / "audit.md")
     args.extend(["--build-backend-wheelhouse", str(wheelhouse)])
@@ -406,9 +457,12 @@ def test_installed_tier_rejects_missing_secure_dir_fd_before_spawn(
         for check in json.loads(json_out.read_text(encoding="utf-8"))["checks"]
         if check["profile"] == "installed"
     ]
-    assert len(installed) == 1
-    assert installed[0]["check_id"] == "installed-build-backend-preflight"
-    assert "secure directory operations" in installed[0]["message"]
+    assert len(installed) == 5
+    assert any(
+        check["check_id"] == "installed-build-backend-preflight"
+        and "secure directory operations" in check["message"]
+        for check in installed
+    )
     assert not spawn_marker.exists()
 
 
@@ -495,6 +549,10 @@ def test_installed_tier_uses_hash_locked_wheelhouse_and_reaches_real_help(
         "installed-console-command": True,
     }
     assert all(check["outcome"] == "success" for check in installed.values())
+    assert all(check["tier"] == 2 for check in installed.values())
+    assert all(
+        check["duration_seconds"] is not None for check in installed.values()
+    )
     assert "127.0.0.1:1" not in report_text
 
 
@@ -1395,7 +1453,7 @@ def test_build_backend_hash_replacement_after_preflight_fails_closed(
     }
     assert installed["installed-build-backend"]["status"] == "FAIL"
     assert installed["installed-build-backend"]["outcome"] == (
-        "missing-build-backend"
+        "execution-failure"
     )
     assert "hash" in installed["installed-build-backend"]["message"].lower()
     assert installed["editable-install"]["status"] == "BLOCKED"
@@ -1518,6 +1576,27 @@ def test_installed_tier_classifies_unsafe_setup_without_installing_it(
                 True,
             ),
             "installed-console-command",
+            OutcomeCategory.MISSING_EXTERNAL_EXECUTABLE,
+        ),
+        (
+            ExecutionResult(
+                ("demo",),
+                Status.FAIL,
+                1,
+                0.1,
+                "",
+                (
+                    "Traceback (most recent call last):\n"
+                    "  File '/usr/lib/python3.12/subprocess.py', line 1955, "
+                    "in _execute_child\n"
+                    "FileNotFoundError: [Errno 2] No such file or directory: "
+                    "'ffmpeg'"
+                ),
+                "command exited with code 1",
+                "unisolated/user-trusted",
+                True,
+            ),
+            "backend-availability",
             OutcomeCategory.MISSING_EXTERNAL_EXECUTABLE,
         ),
         (
@@ -1695,3 +1774,63 @@ def test_installed_execution_outcomes_are_machine_classified(
     result, stage, expected
 ):
     assert audit_assets._classify_installed_outcome(result, stage=stage) is expected
+
+
+@pytest.mark.parametrize(
+    ("stderr", "stage", "expected_status", "expected_outcome"),
+    (
+        (
+            "ModuleNotFoundError: No module named 'click'",
+            "installed-console-command",
+            Status.BLOCKED,
+            OutcomeCategory.MISSING_RUNTIME_PYTHON_DEPENDENCY,
+        ),
+        (
+            "ffmpeg executable not found",
+            "installed-console-command",
+            Status.BLOCKED,
+            OutcomeCategory.MISSING_EXTERNAL_EXECUTABLE,
+        ),
+        (
+            "ModuleNotFoundError: No module named 'setuptools'",
+            "installed-build-backend",
+            Status.BLOCKED,
+            OutcomeCategory.MISSING_BUILD_BACKEND,
+        ),
+        (
+            "metadata generation failed",
+            "editable-install",
+            Status.FAIL,
+            OutcomeCategory.EXECUTION_FAILURE,
+        ),
+    ),
+)
+def test_dependency_inability_is_blocked_but_command_failure_stays_failed(
+    stderr, stage, expected_status, expected_outcome
+):
+    asset = audit_assets.HarnessAsset(
+        "harness:demo", "harness", "/repo/demo", "repository", "demo"
+    )
+    result = ExecutionResult(
+        ("demo",),
+        Status.FAIL,
+        1,
+        0.1,
+        "",
+        stderr,
+        "command exited with code 1",
+        "unisolated/user-trusted",
+        True,
+    )
+
+    check = audit_assets._execution_check(asset, stage, "installed", result)
+
+    assert check.status is expected_status
+    assert check.outcome is expected_outcome
+    assert check.severity is (
+        audit_assets.Severity.WARNING
+        if expected_status is Status.BLOCKED
+        else audit_assets.Severity.ERROR
+    )
+    assert check.tier == 2
+    assert check.duration_seconds == 0.1

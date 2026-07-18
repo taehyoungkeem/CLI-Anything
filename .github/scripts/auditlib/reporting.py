@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 from typing import Iterable, Sequence
 
 from .models import AuditReport, CheckResult, Status
+
+
+_AUDIT_TEMP_PATH = re.compile(
+    r"(?:[A-Za-z]:)?(?:[/\\][^/\\\s;|,\]\)\"']+)*"
+    r"[/\\]audit-assets-(?:offline|installed)-[^/\\\s;|,\]\)\"']+"
+)
 
 
 def render_json(report: AuditReport) -> str:
@@ -16,6 +23,11 @@ def render_json(report: AuditReport) -> str:
 
 def _cell(value: object) -> str:
     return str(value).replace("|", "\\|").replace("\n", " ")
+
+
+def _stable_cell(value: object) -> str:
+    """Remove audit-owned random temporary roots from human-facing evidence."""
+    return _cell(_AUDIT_TEMP_PATH.sub("<audit-temp>", str(value)))
 
 
 def _table(headers: Sequence[str], rows: Iterable[Sequence[object]]) -> list[str]:
@@ -46,6 +58,11 @@ def _check_sort_key(check: CheckResult) -> tuple[object, ...]:
         check.execution_context or "",
         check.tier if check.tier is not None else 99,
         check.outcome.value if check.outcome is not None else "",
+        check.owner or "",
+        check.duration_seconds if check.duration_seconds is not None else -1.0,
+        check.evidence_method or "",
+        check.evidence_summary or "",
+        check.remediation_hint or "",
     )
 
 
@@ -55,18 +72,28 @@ def _detail_lines(checks: Iterable[CheckResult]) -> list[str]:
         return ["None."]
     lines: list[str] = []
     for check in ordered:
-        details = ""
+        details = f"; owner={_stable_cell(check.owner or 'audit')}"
+        if check.tier is not None:
+            details += f"; tier={check.tier}"
+        if check.duration_seconds is not None:
+            details += f"; duration={check.duration_seconds:.3f}s"
         if check.command:
             argv = json.dumps(list(check.command), ensure_ascii=False)
-            details += f"; argv={_cell(argv)}"
+            details += f"; argv={_stable_cell(argv)}"
         if check.execution_context:
-            details += f"; execution={_cell(check.execution_context)}"
+            details += f"; execution={_stable_cell(check.execution_context)}"
         if check.outcome is not None:
             details += f"; outcome={check.outcome.value}"
+        if check.evidence_method:
+            details += f"; evidence={_stable_cell(check.evidence_method)}"
+        if check.evidence_summary:
+            details += f"; summary={_stable_cell(check.evidence_summary)}"
+        if check.remediation_hint:
+            details += f"; remediation={_stable_cell(check.remediation_hint)}"
         lines.append(
-            f"- `{_cell(check.asset_id)}` / `{_cell(check.check_id)}` "
-            f"({_cell(check.profile)}, {check.severity.value}): "
-            f"{_cell(check.message)}{details}"
+            f"- `{_stable_cell(check.asset_id)}` / `{_stable_cell(check.check_id)}` "
+            f"({_stable_cell(check.profile)}, {check.status.value}, "
+            f"{check.severity.value}): {_stable_cell(check.message)}{details}"
         )
     return lines
 

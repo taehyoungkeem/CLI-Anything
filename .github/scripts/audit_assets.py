@@ -78,6 +78,10 @@ ENVIRONMENT_LOOKUP_PATTERN = re.compile(
 PYTHON_DEPENDENCY_PATTERN = re.compile(
     r"(?i)(?:ModuleNotFoundError|No module named)"
 )
+BUILD_BACKEND_DEPENDENCY_PATTERN = re.compile(
+    r"(?i)(?:No module named ['\"]?(?:setuptools|wheel|build)\b|"
+    r"(?:setuptools|wheel|build backend)[^\n]*(?:not found|missing|unavailable))"
+)
 EXTERNAL_EXECUTABLE_PATTERN = re.compile(
     r"(?i)(?:command not found|executables? not available|"
     r"executable[^\n]*(?:not found|missing))"
@@ -168,7 +172,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         except BuildBackendError as error:
             operational_preflight_passed = False
             checks.append(_installed_preflight_failure(error))
-    if operational_preflight_passed and args.mode in {"offline", "installed"}:
+            checks.extend(_installed_preflight_blockers(selected, error))
+    if args.mode in {"offline", "installed"}:
         checks.extend(
             _offline_checks(
                 selected,
@@ -428,8 +433,42 @@ def _installed_preflight_failure(error: BuildBackendError) -> CheckResult:
         True,
         f"shared build-backend preflight blocked: {error}",
         execution_context=UNISOLATED_CONTEXT,
+        tier=2,
+        duration_seconds=0.0,
+        evidence_method="wheelhouse-preflight",
+        evidence_summary=str(error),
+        remediation_hint=(
+            "Provide the exact hash-locked build-backend wheelhouse and rerun "
+            "the installed audit."
+        ),
         outcome=OutcomeCategory.MISSING_BUILD_BACKEND,
     )
+
+
+def _installed_preflight_blockers(
+    harnesses: Sequence[HarnessAsset], error: BuildBackendError
+) -> list[CheckResult]:
+    """Keep every selected installed target visible after shared preflight fails."""
+    message = f"shared build-backend preflight blocked this target: {error}"
+    checks: list[CheckResult] = []
+    for asset in sorted(harnesses, key=lambda item: item.asset_id):
+        for check_id in (
+            "installed-environment",
+            "installed-build-backend",
+            "editable-install",
+            "installed-console-command",
+        ):
+            checks.append(
+                _blocked(
+                    asset,
+                    check_id,
+                    "installed",
+                    message,
+                    execution_context=UNISOLATED_CONTEXT,
+                    outcome=OutcomeCategory.MISSING_BUILD_BACKEND,
+                )
+            )
+    return checks
 
 
 def _installed_checks(
@@ -459,6 +498,14 @@ def _installed_checks(
                     f"from one local wheelhouse for {len(harnesses)} harness(es)"
                 ),
                 execution_context=UNISOLATED_CONTEXT,
+                tier=2,
+                duration_seconds=0.0,
+                evidence_method="wheelhouse-preflight",
+                evidence_summary=(
+                    f"validated {build_backend_provision.lock.name}=="
+                    f"{build_backend_provision.lock.version}"
+                ),
+                remediation_hint="No remediation required.",
                 outcome=OutcomeCategory.SUCCESS,
             )
         )
@@ -861,6 +908,11 @@ def _backend_checks(
                     Severity.INFO,
                     True,
                     "selected harness has no statically executable unsafe action",
+                    tier=3,
+                    evidence_method="static-preflight",
+                    evidence_summary="no unsafe backend action was found",
+                    remediation_hint="No remediation required.",
+                    outcome=OutcomeCategory.SUCCESS,
                 )
             )
 
@@ -1183,7 +1235,16 @@ def _execution_check(
     *,
     outcome: OutcomeCategory | None = None,
 ) -> CheckResult:
+    classified_outcome = outcome or _classify_operational_outcome(
+        result, stage=check_id
+    )
     status = result.status
+    if status is Status.FAIL and classified_outcome in {
+        OutcomeCategory.MISSING_BUILD_BACKEND,
+        OutcomeCategory.MISSING_EXTERNAL_EXECUTABLE,
+        OutcomeCategory.MISSING_RUNTIME_PYTHON_DEPENDENCY,
+    }:
+        status = Status.BLOCKED
     evidence = "\n".join(part for part in (result.stderr, result.stdout) if part)
     severity = (
         Severity.INFO
@@ -1208,7 +1269,16 @@ def _execution_check(
         message,
         command=redact_command(result.command, ()),
         execution_context=result.execution_context,
-        outcome=outcome,
+        tier=_operational_tier(profile, check_id),
+        duration_seconds=result.duration_seconds,
+        evidence_method="subprocess" if result.started else "execution-preflight",
+        evidence_summary=(
+            result.message
+            if not evidence
+            else result.message + "; output=" + evidence.replace("\n", " | ")
+        ),
+        remediation_hint=_remediation_hint(status, classified_outcome),
+        outcome=classified_outcome,
     )
 
 
@@ -1217,26 +1287,39 @@ def _classify_installed_outcome(
     *,
     stage: str,
 ) -> OutcomeCategory:
-    """Classify installed-tier evidence without changing execution status."""
+    """Backward-compatible wrapper for operational outcome classification."""
+    return _classify_operational_outcome(result, stage=stage)
+
+
+def _classify_operational_outcome(
+    result: ExecutionResult,
+    *,
+    stage: str,
+) -> OutcomeCategory:
+    """Separate unavailable prerequisites from an executed command failure."""
     if result.status is Status.PASS:
         return OutcomeCategory.SUCCESS
+    if result.outcome is OutcomeCategory.DESCENDANT_PROCESS_LEAK:
+        return OutcomeCategory.DESCENDANT_PROCESS_LEAK
     evidence = "\n".join((result.message, result.stderr, result.stdout))
     if "timed out" in result.message.lower():
         return OutcomeCategory.TIMEOUT
-    if (
+    missing_executable = (
         not result.started
         and "executable became unavailable" in result.message.lower()
-    ) or EXTERNAL_EXECUTABLE_PATTERN.search(evidence) or (
-        stage == "installed-console-command"
-        and _has_subprocess_exec_file_not_found(evidence)
-    ):
+    ) or bool(EXTERNAL_EXECUTABLE_PATTERN.search(evidence)) or (
+        _has_subprocess_exec_file_not_found(evidence)
+    )
+    if missing_executable:
         return OutcomeCategory.MISSING_EXTERNAL_EXECUTABLE
-    if result.status is Status.BLOCKED:
-        return OutcomeCategory.POLICY_BLOCKED
-    if stage == "installed-build-backend":
+    if stage == "installed-build-backend" and (
+        BUILD_BACKEND_DEPENDENCY_PATTERN.search(evidence)
+    ):
         return OutcomeCategory.MISSING_BUILD_BACKEND
     if PYTHON_DEPENDENCY_PATTERN.search(evidence):
         return OutcomeCategory.MISSING_RUNTIME_PYTHON_DEPENDENCY
+    if result.status is Status.BLOCKED:
+        return OutcomeCategory.POLICY_BLOCKED
     return OutcomeCategory.EXECUTION_FAILURE
 
 
@@ -1269,7 +1352,14 @@ def _blocked(
         message,
         command=redact_command(command, secret_values),
         execution_context=execution_context,
-        outcome=outcome,
+        tier=_operational_tier(profile, check_id),
+        duration_seconds=0.0,
+        evidence_method="policy-preflight",
+        evidence_summary=message,
+        remediation_hint=_remediation_hint(
+            Status.BLOCKED, outcome or OutcomeCategory.POLICY_BLOCKED
+        ),
+        outcome=outcome or OutcomeCategory.POLICY_BLOCKED,
     )
 
 
@@ -1291,7 +1381,13 @@ def _failed(
         True,
         message,
         execution_context=execution_context,
-        outcome=outcome,
+        tier=_operational_tier(profile, check_id),
+        evidence_method="operational-validation",
+        evidence_summary=message,
+        remediation_hint=_remediation_hint(
+            Status.FAIL, outcome or OutcomeCategory.EXECUTION_FAILURE
+        ),
+        outcome=outcome or OutcomeCategory.EXECUTION_FAILURE,
     )
 
 
@@ -1312,7 +1408,41 @@ def _not_applicable(
         False,
         message,
         execution_context=execution_context,
+        tier=_operational_tier(profile, check_id),
+        evidence_method="applicability-check",
+        evidence_summary=message,
+        remediation_hint="No remediation required.",
+        outcome=OutcomeCategory.NOT_APPLICABLE,
     )
+
+
+def _operational_tier(profile: str, check_id: str) -> int:
+    if profile == "backend" or check_id in {"offline-tests", "installed-tests"}:
+        return 3
+    return 2
+
+
+def _remediation_hint(
+    status: Status, outcome: OutcomeCategory
+) -> str:
+    if status in {Status.PASS, Status.NOT_APPLICABLE}:
+        return "No remediation required."
+    if outcome is OutcomeCategory.MISSING_BUILD_BACKEND:
+        return (
+            "Provide the exact hash-locked build backend and rerun the installed "
+            "audit."
+        )
+    if outcome is OutcomeCategory.MISSING_RUNTIME_PYTHON_DEPENDENCY:
+        return "Provision the declared Python runtime dependency and rerun the check."
+    if outcome is OutcomeCategory.MISSING_EXTERNAL_EXECUTABLE:
+        return "Install or expose the required executable and rerun the check."
+    if outcome is OutcomeCategory.DESCENDANT_PROCESS_LEAK:
+        return "Make the command reap descendants and close inherited output pipes."
+    if outcome is OutcomeCategory.TIMEOUT:
+        return "Fix the hanging command or justify a bounded audit timeout change."
+    if status is Status.BLOCKED:
+        return "Satisfy the reported policy prerequisite and rerun the check."
+    return "Inspect the captured evidence, correct the command failure, and rerun."
 
 
 def _read_text(path: Path) -> str:

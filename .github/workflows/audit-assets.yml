@@ -41,15 +41,23 @@ jobs:
           AUDIT_TEST_BUILD_BACKEND_WHEELHOUSE: ${{ runner.temp }}/audit-build-backend-wheelhouse
         run: python -m pytest .github/scripts/tests -q -p no:cacheprovider
 
-      - name: Run static asset audit
+      - name: Run static asset audit regression gate
         run: |
           mkdir -p audit-artifacts
+          set +e
           python .github/scripts/audit_assets.py \
             --repo-root . \
             --codex-home "${{ runner.temp }}/codex-home" \
             --mode static \
             --json-out audit-artifacts/audit.json \
             --markdown-out audit-artifacts/audit.md
+          audit_status=$?
+          set -e
+          python .github/scripts/audit_baseline.py compare \
+            --baseline .github/scripts/audit-static-baseline.json \
+            --report audit-artifacts/audit.json \
+            --repo-root . \
+            --audit-exit "${audit_status}"
 
       - name: Upload static audit reports
         if: always()

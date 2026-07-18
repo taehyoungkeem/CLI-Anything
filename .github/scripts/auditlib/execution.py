@@ -16,9 +16,9 @@ import subprocess
 import threading
 import time
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from .models import Status
+from .models import OutcomeCategory, Status
 
 
 MAX_OUTPUT_BYTES = 8 * 1024
@@ -191,6 +191,7 @@ class ExecutionResult:
     message: str
     execution_context: str
     started: bool
+    outcome: OutcomeCategory | None = field(default=None, kw_only=True)
 
     def to_dict(self) -> dict[str, object]:
         """Return a deterministic JSON-ready record."""
@@ -200,6 +201,7 @@ class ExecutionResult:
             "execution_context": self.execution_context,
             "exit_code": self.exit_code,
             "message": self.message,
+            "outcome": self.outcome.value if self.outcome is not None else None,
             "started": self.started,
             "status": self.status.value,
             "stderr": self.stderr,
@@ -326,6 +328,7 @@ def run_checked(
             message=_evidence(blocked_message, secret_values),
             context=execution_policy.execution_context,
             started=False,
+            outcome=OutcomeCategory.POLICY_BLOCKED,
         )
 
     started_at = time.monotonic()
@@ -352,6 +355,7 @@ def run_checked(
             started=False,
             stderr=_evidence(str(error), secret_values),
             duration=_duration_since(started_at),
+            outcome=OutcomeCategory.MISSING_EXTERNAL_EXECUTABLE,
         )
 
     assert process.stdout is not None
@@ -385,9 +389,26 @@ def run_checked(
     except OSError as error:
         wait_error = error
         _terminate_process_group(process)
-    finally:
-        for reader in readers:
-            reader.join(timeout=2)
+    cleanup_anomaly: str | None = None
+    if not timed_out and wait_error is None and _process_group_has_members(process):
+        cleanup_anomaly = (
+            "leader exited while descendant process-group members survived"
+        )
+        _terminate_process_group(process)
+
+    readers_stopped = _join_readers(readers)
+    if not readers_stopped:
+        if cleanup_anomaly is None and not timed_out and wait_error is None:
+            cleanup_anomaly = "leader exited with open descendant reader pipes"
+        _terminate_process_group(process)
+        readers_stopped = _join_readers(readers)
+    if not readers_stopped:
+        for stream in (process.stdout, process.stderr):
+            try:
+                stream.close()
+            except OSError:
+                pass
+        _join_readers(readers)
 
     stdout = stdout_buffer.render(secret_values)
     stderr = stderr_buffer.render(secret_values)
@@ -402,6 +423,7 @@ def run_checked(
             stdout=stdout,
             stderr=stderr,
             duration=duration,
+            outcome=OutcomeCategory.TIMEOUT,
         )
     if wait_error is not None:
         return _result(
@@ -415,9 +437,23 @@ def run_checked(
                 stderr + "\n" + _evidence(str(wait_error), secret_values)
             ),
             duration=duration,
+            outcome=OutcomeCategory.EXECUTION_FAILURE,
         )
 
     return_code = process.returncode
+    if cleanup_anomaly is not None:
+        return _result(
+            command=reported_command,
+            status=Status.FAIL,
+            message=cleanup_anomaly + "; process group terminated",
+            context=execution_policy.execution_context,
+            started=True,
+            exit_code=return_code,
+            stdout=stdout,
+            stderr=stderr,
+            duration=duration,
+            outcome=OutcomeCategory.DESCENDANT_PROCESS_LEAK,
+        )
     status = Status.PASS if return_code == 0 else Status.FAIL
     return _result(
         command=reported_command,
@@ -433,6 +469,11 @@ def run_checked(
         stdout=stdout,
         stderr=stderr,
         duration=duration,
+        outcome=(
+            OutcomeCategory.SUCCESS
+            if status is Status.PASS
+            else OutcomeCategory.EXECUTION_FAILURE
+        ),
     )
 
 
@@ -447,6 +488,7 @@ def _result(
     stdout: str = "",
     stderr: str = "",
     duration: float = 0.0,
+    outcome: OutcomeCategory | None = None,
 ) -> ExecutionResult:
     return ExecutionResult(
         command=command,
@@ -458,6 +500,7 @@ def _result(
         message=message,
         execution_context=context,
         started=started,
+        outcome=outcome,
     )
 
 
@@ -656,6 +699,29 @@ def _find_unsafe_action(command: Sequence[str]) -> str | None:
         if match is not None:
             return match.group(1).lower()
     return None
+
+
+def _process_group_has_members(process: subprocess.Popen[bytes]) -> bool:
+    """Return whether the audit-owned POSIX process group still has members."""
+    if os.name != "posix":
+        return False
+    try:
+        os.killpg(process.pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _join_readers(
+    readers: Sequence[threading.Thread], timeout: float = 1.0
+) -> bool:
+    """Join pipe drainers within one shared deadline."""
+    deadline = time.monotonic() + timeout
+    for reader in readers:
+        reader.join(timeout=max(0.0, deadline - time.monotonic()))
+    return all(not reader.is_alive() for reader in readers)
 
 
 def _terminate_process_group(process: subprocess.Popen[bytes]) -> None:
