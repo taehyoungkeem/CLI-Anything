@@ -159,3 +159,73 @@ def test_purge_fails_before_mutation_without_secure_dir_fd_support(
     assert inherited_trace.read_text(encoding="utf-8") == (
         "INERT_PTH_PLACEHOLDER\n"
     )
+
+
+def test_post_editable_purge_preserves_only_exact_allowed_inert_pth(tmp_path):
+    wheelhouse = tmp_path / "wheelhouse"
+    wheelhouse.mkdir()
+    wheel = wheelhouse / "setuptools-83.0.0-py3-none-any.whl"
+    wheel.write_bytes(b"fixture wheel")
+    provision = validate_build_backend_wheelhouse(
+        wheelhouse,
+        _lock(tmp_path / "lock.txt", hashlib.sha256(wheel.read_bytes()).hexdigest()),
+    )
+    audit_root = tmp_path / "audit"
+    environment_root = audit_root / "venv"
+    site_packages = (
+        environment_root / "Lib" / "site-packages"
+        if os.name == "nt"
+        else environment_root
+        / "lib"
+        / f"python{sys.version_info.major}.{sys.version_info.minor}"
+        / "site-packages"
+    )
+    site_packages.mkdir(parents=True)
+    (site_packages / "setuptools").mkdir()
+    editable_root = tmp_path / "demo" / "agent-harness"
+    editable_root.mkdir(parents=True)
+    editable_pth = site_packages / "__editable__.cli_anything_demo-0.1.0.pth"
+    editable_pth.write_text(str(editable_root.resolve()) + "\n", encoding="utf-8")
+
+    result = build_backend.purge_build_backend_install_target(
+        provision,
+        environment_root,
+        audit_root,
+        allowed_pth_targets=(editable_root,),
+    )
+
+    assert result.valid is True
+    assert not (site_packages / "setuptools").exists()
+    assert editable_pth.read_text(encoding="utf-8") == (
+        str(editable_root.resolve()) + "\n"
+    )
+
+    editable_pth.write_text(
+        str(editable_root.resolve()) + "\nimport os\n",
+        encoding="utf-8",
+    )
+    rejected = build_backend.purge_build_backend_install_target(
+        provision,
+        environment_root,
+        audit_root,
+        allowed_pth_targets=(editable_root,),
+    )
+
+    assert rejected.valid is False
+    assert rejected.untrusted_pth == (editable_pth.name,)
+
+    injected_root = tmp_path / "demo\nimport os"
+    injected_root.mkdir()
+    editable_pth.write_text(
+        str(injected_root.resolve()) + "\n",
+        encoding="utf-8",
+    )
+    injected = build_backend.purge_build_backend_install_target(
+        provision,
+        environment_root,
+        audit_root,
+        allowed_pth_targets=(injected_root,),
+    )
+
+    assert injected.valid is False
+    assert "line break" in injected.message

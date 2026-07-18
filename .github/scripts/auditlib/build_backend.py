@@ -246,6 +246,8 @@ def purge_build_backend_install_target(
     provision: BuildBackendProvision,
     environment_root: Path,
     audit_temporary_root: Path,
+    *,
+    allowed_pth_targets: tuple[Path, ...] = (),
 ) -> BuildBackendPurgeResult:
     """Remove inherited setuptools traces before any child Python can load them.
 
@@ -254,7 +256,8 @@ def purge_build_backend_install_target(
     opened once, every descendant is opened relative to its parent's retained
     descriptor, and all removal is descriptor-relative.  Nested links are
     unlinked rather than followed and hard links lose only the in-venv directory
-    entry.
+    entry.  Post-editable callers may preserve a ``.pth`` only when its entire
+    regular-file payload is one exact canonical path explicitly supplied here.
     """
     if provision.lock.name != "setuptools":
         return _purge_result(
@@ -266,6 +269,23 @@ def purge_build_backend_install_target(
     unsafe: list[str] = []
     removed: list[str] = []
     descriptors: tuple[int, ...] = ()
+    try:
+        resolved_allowed_pth_values = tuple(
+            str(path.expanduser().resolve(strict=True))
+            for path in allowed_pth_targets
+        )
+    except (OSError, RuntimeError) as error:
+        return _purge_result(
+            unsafe=(f"cannot resolve allowed editable .pth target: {error}",)
+        )
+    if any(
+        "\n" in value or "\r" in value
+        for value in resolved_allowed_pth_values
+    ):
+        return _purge_result(
+            unsafe=("allowed editable .pth target contains a line break",)
+        )
+    allowed_pth_values = frozenset(resolved_allowed_pth_values)
     try:
         descriptors = _open_audit_site_packages_chain(
             environment_root,
@@ -296,6 +316,12 @@ def purge_build_backend_install_target(
                 for name in final_names
                 if name.casefold().endswith(".pth")
                 and not _is_build_backend_trace(name)
+                and not _is_allowed_inert_pth(
+                    descriptor,
+                    name,
+                    allowed_pth_values,
+                    unsafe,
+                )
             )
         )
     except BuildBackendError as error:
@@ -311,6 +337,39 @@ def purge_build_backend_install_target(
         untrusted_pth=untrusted_pth,
         unsafe=tuple(sorted(set(unsafe))),
     )
+
+
+def _is_allowed_inert_pth(
+    parent_fd: int,
+    name: str,
+    allowed_values: frozenset[str],
+    unsafe: list[str],
+) -> bool:
+    if not allowed_values:
+        return False
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(name, flags, dir_fd=parent_fd)
+        with os.fdopen(descriptor, "rb") as stream:
+            metadata = os.fstat(stream.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+                unsafe.append(f"editable .pth is not a private regular file: {name}")
+                return False
+            if metadata.st_size > 4096:
+                unsafe.append(f"editable .pth exceeds the audit size limit: {name}")
+                return False
+            payload = stream.read()
+    except OSError as error:
+        unsafe.append(
+            f"cannot read editable .pth without following links {name}: {error}"
+        )
+        return False
+    try:
+        text = payload.decode("utf-8")
+    except UnicodeError:
+        unsafe.append(f"editable .pth is not UTF-8: {name}")
+        return False
+    return any(text in {value + "\n", value + "\r\n"} for value in allowed_values)
 
 
 def _is_build_backend_trace(name: str) -> bool:

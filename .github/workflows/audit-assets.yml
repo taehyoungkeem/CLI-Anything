@@ -20,25 +20,43 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: .github/scripts/requirements-audit.txt
+          cache-dependency-path: |
+            .github/scripts/requirements-audit.txt
+            .github/scripts/requirements-build-backend.txt
+            .github/scripts/requirements-installed-runtime.txt
+            .github/scripts/requirements-installed-tests.txt
 
       - name: Install audit dependencies
         run: python -m pip install -r .github/scripts/requirements-audit.txt
 
-      - name: Prepare pinned installed-tier build backend
+      - name: Prepare pinned installed-tier wheelhouses
         run: |
           mkdir -p "${RUNNER_TEMP}/audit-build-backend-wheelhouse"
+          mkdir -p "${RUNNER_TEMP}/audit-installed-wheelhouse"
           python -m pip download \
             --only-binary=:all: \
             --no-deps \
             --require-hashes \
             --dest "${RUNNER_TEMP}/audit-build-backend-wheelhouse" \
             -r .github/scripts/requirements-build-backend.txt
+          python -m pip download \
+            --only-binary=:all: \
+            --no-deps \
+            --require-hashes \
+            --dest "${RUNNER_TEMP}/audit-installed-wheelhouse" \
+            -r .github/scripts/requirements-installed-runtime.txt
+          python -m pip download \
+            --only-binary=:all: \
+            --no-deps \
+            --require-hashes \
+            --dest "${RUNNER_TEMP}/audit-installed-wheelhouse" \
+            -r .github/scripts/requirements-installed-tests.txt
 
       - name: Test audit tooling
         env:
           PYTHONPATH: .github/scripts
           AUDIT_TEST_BUILD_BACKEND_WHEELHOUSE: ${{ runner.temp }}/audit-build-backend-wheelhouse
+          AUDIT_TEST_INSTALLED_WHEELHOUSE: ${{ runner.temp }}/audit-installed-wheelhouse
         run: python -m pytest .github/scripts/tests -q -p no:cacheprovider
 
       - name: Run static asset audit regression gate

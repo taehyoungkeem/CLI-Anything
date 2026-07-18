@@ -12,6 +12,8 @@ import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
+from packaging.requirements import Requirement
+
 from auditlib.build_backend import (
     BuildBackendError,
     BuildBackendProvision,
@@ -44,6 +46,10 @@ from auditlib.execution import (
     redact_command,
     run_checked,
 )
+from auditlib.installed_runtime import (
+    InstalledAuditOperations,
+    run_installed_checks,
+)
 from auditlib.models import (
     AuditReport,
     CheckResult,
@@ -64,6 +70,9 @@ from auditlib.validation import (
 SCRIPT_ROOT = Path(__file__).resolve().parent
 POLICY_PATH = SCRIPT_ROOT / "audit-policy.json"
 BUILD_BACKEND_LOCK_PATH = SCRIPT_ROOT / "requirements-build-backend.txt"
+RUNTIME_LOCK_PATH = SCRIPT_ROOT / "requirements-installed-runtime.txt"
+TEST_TOOLCHAIN_LOCK_PATH = SCRIPT_ROOT / "requirements-installed-tests.txt"
+PYTEST_ROOT_REQUIREMENT = Requirement("pytest==9.1.1")
 DEFAULT_TIMEOUT_SECONDS = 120.0
 SAFE_ENVIRONMENT_NAMES = (
     "LANG",
@@ -125,6 +134,14 @@ def build_parser() -> argparse.ArgumentParser:
             "build backend; never downloaded by the audit"
         ),
     )
+    parser.add_argument(
+        "--installed-wheelhouse",
+        type=Path,
+        help=(
+            "explicit local wheelhouse containing exact hash-locked runtime "
+            "and installed-test wheels; never downloaded by the audit"
+        ),
+    )
     parser.add_argument("--json-out", type=Path, required=True)
     parser.add_argument("--markdown-out", type=Path, required=True)
     return parser
@@ -149,6 +166,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("unisolated execution requires explicit --select values")
     if args.build_backend_wheelhouse is not None and args.mode != "installed":
         parser.error("--build-backend-wheelhouse is only valid in installed mode")
+    if args.installed_wheelhouse is not None and args.mode != "installed":
+        parser.error("--installed-wheelhouse is only valid in installed mode")
 
     repo_root = args.repo_root.expanduser().resolve()
     codex_home = args.codex_home.expanduser().resolve()
@@ -201,6 +220,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 policy,
                 allow_unisolated=args.allow_unisolated_execution,
                 build_backend_provision=build_backend_provision,
+                installed_wheelhouse=args.installed_wheelhouse,
             )
         )
     if args.mode == "backend":
@@ -496,373 +516,33 @@ def _installed_checks(
     *,
     allow_unisolated: bool,
     build_backend_provision: BuildBackendProvision | None,
+    installed_wheelhouse: Path | None,
 ) -> list[CheckResult]:
-    checks: list[CheckResult] = []
-    unsafe_actions = _unsafe_actions(policy)
-    if allow_unisolated:
-        if build_backend_provision is None:
-            raise RuntimeError("installed build-backend preflight was not performed")
-        checks.append(
-            CheckResult(
-                "audit:installed-tier",
-                "installed-build-backend-preflight",
-                "installed",
-                Status.PASS,
-                Severity.INFO,
-                True,
-                (
-                    f"validated {build_backend_provision.lock.name}=="
-                    f"{build_backend_provision.lock.version} "
-                    f"from one local wheelhouse for {len(harnesses)} harness(es)"
-                ),
-                execution_context=UNISOLATED_CONTEXT,
-                tier=2,
-                duration_seconds=0.0,
-                evidence_method="wheelhouse-preflight",
-                evidence_summary=(
-                    f"validated {build_backend_provision.lock.name}=="
-                    f"{build_backend_provision.lock.version}"
-                ),
-                remediation_hint="No remediation required.",
-                outcome=OutcomeCategory.SUCCESS,
-            )
-        )
-    with tempfile.TemporaryDirectory(prefix="audit-assets-installed-") as temporary:
-        temporary_root = Path(temporary)
-        backend_requirements_path: Path | None = None
-        if build_backend_provision is not None:
-            backend_requirements_path = temporary_root / "build-backend.lock"
-            backend_requirements_path.write_text(
-                f"{build_backend_provision.lock.name}=="
-                f"{build_backend_provision.lock.version} "
-                f"--hash=sha256:{build_backend_provision.lock.sha256}\n",
-                encoding="utf-8",
-            )
-        for index, asset in enumerate(harnesses):
-            setup_path = Path(asset.setup_path)
-            unsafe = _unsafe_source_action([setup_path], unsafe_actions)
-            if unsafe is not None:
-                checks.extend(
-                    [
-                        _blocked(
-                            asset,
-                            "editable-install",
-                            "installed",
-                            f"refused setup source containing unsafe action: {unsafe}",
-                            execution_context=(
-                                UNISOLATED_CONTEXT
-                                if allow_unisolated
-                                else BLOCKED_CONTEXT
-                            ),
-                            outcome=OutcomeCategory.UNSAFE_SOURCE,
-                        ),
-                        _blocked(
-                            asset,
-                            "installed-console-command",
-                            "installed",
-                            "editable install was not safely available",
-                            execution_context=(
-                                UNISOLATED_CONTEXT
-                                if allow_unisolated
-                                else BLOCKED_CONTEXT
-                            ),
-                            outcome=OutcomeCategory.UNSAFE_SOURCE,
-                        ),
-                    ]
-                )
-                continue
-
-            environment_root = temporary_root / f"venv-{index}"
-            python = _environment_executable(environment_root, "python")
-            install_command = [
-                str(python),
-                "-m",
-                "pip",
-                "install",
-                "--disable-pip-version-check",
-                "--no-input",
-                "--no-index",
-                "--no-deps",
-                "--no-compile",
-                "--no-build-isolation",
-                "-e",
-                asset.path,
-            ]
-            create_command = [
-                sys.executable,
-                "-m",
-                "venv",
-                str(environment_root),
-            ]
-            create_result = _run_declared_probe(
-                asset,
-                "installed-environment",
-                create_command,
-                timeout,
-                _execution_environment({"PYTHONDONTWRITEBYTECODE": "1"}),
-                allow_unisolated=allow_unisolated,
-                read_only=False,
-            )
-            checks.append(
-                _execution_check(
-                    asset,
-                    "installed-environment",
-                    "installed",
-                    create_result,
-                    outcome=_classify_installed_outcome(
-                        create_result,
-                        stage="installed-environment",
-                    ),
-                )
-            )
-            if create_result.status is not Status.PASS:
-                dependent_outcome = _classify_installed_outcome(
-                    create_result,
-                    stage="installed-environment",
-                )
-                checks.extend(
-                    [
-                        _blocked(
-                            asset,
-                            "editable-install",
-                            "installed",
-                            "isolated environment could not be created",
-                            command=install_command,
-                            execution_context=create_result.execution_context,
-                            outcome=dependent_outcome,
-                        ),
-                        _blocked(
-                            asset,
-                            "installed-console-command",
-                            "installed",
-                            "isolated environment could not be created",
-                            execution_context=create_result.execution_context,
-                            outcome=dependent_outcome,
-                        ),
-                    ]
-                )
-                continue
-
-            if build_backend_provision is None:
-                checks.extend(
-                    [
-                        _blocked(
-                            asset,
-                            "editable-install",
-                            "installed",
-                            "hash-locked build backend was not provisioned",
-                            command=install_command,
-                            execution_context=create_result.execution_context,
-                            outcome=OutcomeCategory.MISSING_BUILD_BACKEND,
-                        ),
-                        _blocked(
-                            asset,
-                            "installed-console-command",
-                            "installed",
-                            "hash-locked build backend was not provisioned",
-                            execution_context=create_result.execution_context,
-                            outcome=OutcomeCategory.MISSING_BUILD_BACKEND,
-                        ),
-                    ]
-                )
-                continue
-            assert backend_requirements_path is not None
-
-            pip_environment = _execution_environment(
-                {
-                    "PIP_DISABLE_PIP_VERSION_CHECK": "1",
-                    "PIP_NO_INDEX": "1",
-                    "PIP_CONFIG_FILE": os.devnull,
-                    "PYTHONDONTWRITEBYTECODE": "1",
-                    "PYTHONNOUSERSITE": "1",
-                }
-            )
-            backend_command = [
-                str(python),
-                "-m",
-                "pip",
-                "install",
-                "--disable-pip-version-check",
-                "--no-input",
-                "--no-index",
-                "--no-deps",
-                "--no-compile",
-                "--only-binary=:all:",
-                "--require-hashes",
-                "--find-links",
-                str(build_backend_provision.wheelhouse),
-                "-r",
-                str(backend_requirements_path),
-            ]
-            purge_result = purge_build_backend_install_target(
-                build_backend_provision,
-                environment_root,
-                temporary_root,
-            )
-            if purge_result.valid:
-                backend_result = _run_declared_probe(
-                    asset,
-                    "installed-build-backend",
-                    backend_command,
-                    timeout,
-                    pip_environment,
-                    allow_unisolated=allow_unisolated,
-                    read_only=False,
-                )
-            else:
-                backend_result = ExecutionResult(
-                    command=tuple(backend_command),
-                    status=Status.FAIL,
-                    exit_code=None,
-                    duration_seconds=0.0,
-                    stdout="",
-                    stderr="",
-                    message=(
-                        "refused build-backend install before child Python; "
-                        f"{purge_result.message}"
-                    ),
-                    execution_context=create_result.execution_context,
-                    started=False,
-                )
-            if backend_result.status is Status.PASS:
-                backend_verification = verify_installed_build_backend(
-                    build_backend_provision,
-                    environment_root,
-                    temporary_root,
-                )
-                if not backend_verification.valid:
-                    backend_result = ExecutionResult(
-                        command=backend_result.command,
-                        status=Status.FAIL,
-                        exit_code=backend_result.exit_code,
-                        duration_seconds=backend_result.duration_seconds,
-                        stdout=backend_result.stdout,
-                        stderr=backend_result.stderr,
-                        message=(
-                            f"{backend_result.message}; "
-                            f"{backend_verification.message}"
-                        ),
-                        execution_context=backend_result.execution_context,
-                        started=backend_result.started,
-                    )
-            backend_outcome = _classify_installed_outcome(
-                backend_result,
-                stage="installed-build-backend",
-            )
-            checks.append(
-                _execution_check(
-                    asset,
-                    "installed-build-backend",
-                    "installed",
-                    backend_result,
-                    outcome=backend_outcome,
-                )
-            )
-            if backend_result.status is not Status.PASS:
-                checks.extend(
-                    [
-                        _blocked(
-                            asset,
-                            "editable-install",
-                            "installed",
-                            "hash-locked build backend could not be installed",
-                            command=install_command,
-                            execution_context=backend_result.execution_context,
-                            outcome=backend_outcome,
-                        ),
-                        _blocked(
-                            asset,
-                            "installed-console-command",
-                            "installed",
-                            "editable install was not available because the build backend failed",
-                            execution_context=backend_result.execution_context,
-                            outcome=backend_outcome,
-                        ),
-                    ]
-                )
-                continue
-
-            install_result = _run_declared_probe(
-                asset,
-                "editable-install",
-                install_command,
-                timeout,
-                pip_environment,
-                allow_unisolated=allow_unisolated,
-                read_only=False,
-            )
-            install_check = _execution_check(
-                asset,
-                "editable-install",
-                "installed",
-                install_result,
-                outcome=_classify_installed_outcome(
-                    install_result,
-                    stage="editable-install",
-                ),
-            )
-            checks.append(install_check)
-            if install_check.status is not Status.PASS:
-                install_outcome = _classify_installed_outcome(
-                    install_result,
-                    stage="editable-install",
-                )
-                checks.append(
-                    _blocked(
-                        asset,
-                        "installed-console-command",
-                        "installed",
-                        "editable install did not complete; console check not run",
-                        execution_context=install_result.execution_context,
-                        outcome=install_outcome,
-                    )
-                )
-                continue
-
-            command_name = _console_command(setup_path)
-            if command_name is None:
-                checks.append(
-                    _failed(
-                        asset,
-                        "installed-console-command",
-                        "installed",
-                        "setup.py has no statically readable console_scripts entry",
-                        execution_context=UNISOLATED_CONTEXT,
-                        outcome=OutcomeCategory.EXECUTION_FAILURE,
-                    )
-                )
-                continue
-            command_path = _environment_executable(environment_root, command_name)
-            console_command = [str(command_path), "--help"]
-            command_result = _run_declared_probe(
-                asset,
-                "installed-console-command",
-                console_command,
-                timeout,
-                _execution_environment(
-                    {
-                        "CLI_ANYTHING_FORCE_INSTALLED": "1",
-                        "PATH": str(command_path.parent),
-                        "PYTHONDONTWRITEBYTECODE": "1",
-                        "PYTHONNOUSERSITE": "1",
-                    }
-                ),
-                allow_unisolated=allow_unisolated,
-                read_only=True,
-            )
-            checks.append(
-                _execution_check(
-                    asset,
-                    "installed-console-command",
-                    "installed",
-                    command_result,
-                    outcome=_classify_installed_outcome(
-                        command_result,
-                        stage="installed-console-command",
-                    ),
-                )
-            )
-    return checks
+    return run_installed_checks(
+        harnesses,
+        timeout,
+        unsafe_actions=_unsafe_actions(policy),
+        allow_unisolated=allow_unisolated,
+        build_backend_provision=build_backend_provision,
+        installed_wheelhouse=installed_wheelhouse,
+        runtime_lock_path=RUNTIME_LOCK_PATH,
+        test_toolchain_lock_path=TEST_TOOLCHAIN_LOCK_PATH,
+        pytest_root_requirement=PYTEST_ROOT_REQUIREMENT,
+        operations=InstalledAuditOperations(
+            unsafe_source_action=_unsafe_source_action,
+            run_probe=_run_declared_probe,
+            execution_environment=_execution_environment,
+            environment_executable=_environment_executable,
+            purge_backend=purge_build_backend_install_target,
+            verify_backend=verify_installed_build_backend,
+            execution_check=_execution_check,
+            blocked=_blocked,
+            failed=_failed,
+            console_command=_console_command,
+            offline_test_files=_offline_test_files,
+            classify_outcome=_classify_installed_outcome,
+        ),
+    )
 
 
 def _backend_policy_blocked_checks(
@@ -1276,6 +956,7 @@ def _failed(
     message: str,
     *,
     execution_context: str | None = None,
+    tier: int | None = None,
     outcome: OutcomeCategory | None = None,
 ) -> CheckResult:
     return CheckResult(
@@ -1287,7 +968,7 @@ def _failed(
         True,
         message,
         execution_context=execution_context,
-        tier=_operational_tier(profile, check_id),
+        tier=tier if tier is not None else _operational_tier(profile, check_id),
         evidence_method="operational-validation",
         evidence_summary=message,
         remediation_hint=_remediation_hint(

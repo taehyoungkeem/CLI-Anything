@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -143,8 +144,11 @@ def _repack_local_setuptools(wheelhouse: Path) -> Path:
 def _wheelhouse_and_lock(tmp_path: Path) -> tuple[Path, Path]:
     configured = os.environ.get("AUDIT_TEST_BUILD_BACKEND_WHEELHOUSE")
     if configured:
-        wheelhouse = Path(configured)
+        source_wheelhouse = Path(configured)
+        wheelhouse = tmp_path / "wheelhouse"
+        wheelhouse.mkdir()
         wheel = wheelhouse / f"setuptools-{SETUPTOOLS_VERSION}-py3-none-any.whl"
+        shutil.copyfile(source_wheelhouse / wheel.name, wheel)
     else:
         wheelhouse = tmp_path / "wheelhouse"
         wheel = _repack_local_setuptools(wheelhouse)
