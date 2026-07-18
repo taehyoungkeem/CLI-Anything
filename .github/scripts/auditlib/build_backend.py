@@ -79,6 +79,7 @@ class BuildBackendPurgeResult:
     message: str
     removed: tuple[str, ...] = ()
     remaining: tuple[str, ...] = ()
+    untrusted_pth: tuple[str, ...] = ()
     unsafe: tuple[str, ...] = ()
 
 
@@ -236,6 +237,11 @@ def verify_installed_build_backend(
     )
 
 
+def validate_build_backend_purge_platform() -> None:
+    """Fail before installed-tier subprocesses if secure purge is unavailable."""
+    _require_secure_dir_fd_capabilities()
+
+
 def purge_build_backend_install_target(
     provision: BuildBackendProvision,
     environment_root: Path,
@@ -244,9 +250,11 @@ def purge_build_backend_install_target(
     """Remove inherited setuptools traces before any child Python can load them.
 
     Only exact, known direct children of the canonical audit-created
-    ``site-packages`` directory are selected.  Removal is descriptor-relative;
-    nested links are unlinked rather than followed and hard links lose only the
-    in-venv directory entry.
+    ``site-packages`` directory are selected.  The canonical temporary root is
+    opened once, every descendant is opened relative to its parent's retained
+    descriptor, and all removal is descriptor-relative.  Nested links are
+    unlinked rather than followed and hard links lose only the in-venv directory
+    entry.
     """
     if provision.lock.name != "setuptools":
         return _purge_result(
@@ -255,19 +263,15 @@ def purge_build_backend_install_target(
                 f"setuptools backend, not {provision.lock.name}",
             )
         )
+    unsafe: list[str] = []
+    removed: list[str] = []
+    descriptors: tuple[int, ...] = ()
     try:
-        _environment, site_packages = _audit_venv_paths(
+        descriptors = _open_audit_site_packages_chain(
             environment_root,
             audit_temporary_root,
         )
-    except BuildBackendError as error:
-        return _purge_result(unsafe=(str(error),))
-
-    unsafe: list[str] = []
-    removed: list[str] = []
-    descriptor: int | None = None
-    try:
-        descriptor = _open_directory_no_follow(site_packages)
+        descriptor = descriptors[-1]
         initial_names = _directory_names_from_fd(
             descriptor,
             "site-packages",
@@ -286,15 +290,25 @@ def purge_build_backend_install_target(
         remaining = tuple(
             sorted(name for name in final_names if _is_build_backend_trace(name))
         )
+        untrusted_pth = tuple(
+            sorted(
+                name
+                for name in final_names
+                if name.casefold().endswith(".pth")
+                and not _is_build_backend_trace(name)
+            )
+        )
     except BuildBackendError as error:
         unsafe.append(str(error))
         remaining = ()
+        untrusted_pth = ()
     finally:
-        if descriptor is not None:
+        for descriptor in reversed(descriptors):
             os.close(descriptor)
     return _purge_result(
         removed=tuple(sorted(removed)),
         remaining=remaining,
+        untrusted_pth=untrusted_pth,
         unsafe=tuple(sorted(set(unsafe))),
     )
 
@@ -308,6 +322,91 @@ def _is_build_backend_trace(name: str) -> bool:
     )
 
 
+def _require_secure_dir_fd_capabilities() -> None:
+    missing: list[str] = []
+    if not hasattr(os, "O_DIRECTORY"):
+        missing.append("O_DIRECTORY")
+    if not hasattr(os, "O_NOFOLLOW"):
+        missing.append("O_NOFOLLOW")
+
+    supports_dir_fd = getattr(os, "supports_dir_fd", ())
+    for label, operation in (
+        ("open(dir_fd)", os.open),
+        ("stat(dir_fd)", os.stat),
+        ("unlink(dir_fd)", os.unlink),
+        ("rmdir(dir_fd)", os.rmdir),
+    ):
+        if operation not in supports_dir_fd:
+            missing.append(label)
+
+    supports_follow_symlinks = getattr(os, "supports_follow_symlinks", ())
+    if os.stat not in supports_follow_symlinks:
+        missing.append("stat(follow_symlinks=False)")
+
+    supports_fd = getattr(os, "supports_fd", ())
+    if os.scandir not in supports_fd:
+        missing.append("scandir(fd)")
+
+    if missing:
+        raise BuildBackendError(
+            "platform lacks required secure directory operations: "
+            + ", ".join(missing)
+        )
+
+
+def _open_audit_site_packages_chain(
+    environment_root: Path,
+    audit_temporary_root: Path,
+) -> tuple[int, ...]:
+    """Anchor the audit root and retain each no-follow descendant descriptor."""
+    validate_build_backend_purge_platform()
+    requested_audit = audit_temporary_root.expanduser().absolute()
+    requested_environment = environment_root.expanduser().absolute()
+    try:
+        audit_root = requested_audit.resolve(strict=True)
+        relative_environment = requested_environment.relative_to(requested_audit)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise BuildBackendError(
+            f"cannot contain audit venv under its temporary root: {error}"
+        ) from error
+    if not relative_environment.parts or ".." in relative_environment.parts:
+        raise BuildBackendError("venv must be below the audit temporary root")
+
+    site_components = (
+        ("Lib", "site-packages")
+        if os.name == "nt"
+        else (
+            "lib",
+            f"python{sys.version_info.major}.{sys.version_info.minor}",
+            "site-packages",
+        )
+    )
+    components = relative_environment.parts + site_components
+    descriptors: list[int] = []
+    try:
+        descriptors.append(_open_directory_no_follow(audit_root))
+        for component in components:
+            if (
+                not component
+                or component in {".", ".."}
+                or Path(component).name != component
+            ):
+                raise BuildBackendError(
+                    f"unsafe audit venv directory component: {component!r}"
+                )
+            descriptors.append(
+                _open_directory_no_follow(
+                    Path(component),
+                    dir_fd=descriptors[-1],
+                )
+            )
+    except (BuildBackendError, OSError, TypeError):
+        for descriptor in reversed(descriptors):
+            os.close(descriptor)
+        raise
+    return tuple(descriptors)
+
+
 def _open_directory_no_follow(path: Path, *, dir_fd: int | None = None) -> int:
     if not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
         raise BuildBackendError(
@@ -316,7 +415,7 @@ def _open_directory_no_follow(path: Path, *, dir_fd: int | None = None) -> int:
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
         descriptor = os.open(path, flags, dir_fd=dir_fd)
-    except OSError as error:
+    except (OSError, TypeError) as error:
         raise BuildBackendError(
             f"cannot open directory without following links {path}: {error}"
         ) from error
@@ -335,7 +434,7 @@ def _directory_names_from_fd(
     try:
         with os.scandir(descriptor) as iterator:
             return tuple(sorted(entry.name for entry in iterator))
-    except OSError as error:
+    except (OSError, TypeError) as error:
         unsafe.append(f"cannot scan {label} without following links: {error}")
         return ()
 
@@ -624,14 +723,17 @@ def _purge_result(
     *,
     removed: tuple[str, ...] = (),
     remaining: tuple[str, ...] = (),
+    untrusted_pth: tuple[str, ...] = (),
     unsafe: tuple[str, ...] = (),
 ) -> BuildBackendPurgeResult:
-    valid = not remaining and not unsafe
+    valid = not remaining and not untrusted_pth and not unsafe
     details: list[str] = []
     if removed:
         details.append("removed=" + ", ".join(removed))
     if remaining:
         details.append("remaining=" + ", ".join(remaining))
+    if untrusted_pth:
+        details.append("untrusted-pth=" + ", ".join(untrusted_pth))
     if unsafe:
         details.append("unsafe=" + ", ".join(unsafe))
     return BuildBackendPurgeResult(
@@ -644,6 +746,7 @@ def _purge_result(
         ),
         removed=removed,
         remaining=remaining,
+        untrusted_pth=untrusted_pth,
         unsafe=unsafe,
     )
 

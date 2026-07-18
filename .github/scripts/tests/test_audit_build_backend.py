@@ -1,8 +1,11 @@
 import hashlib
+import os
+import sys
 from pathlib import Path
 
 import pytest
 
+from auditlib import build_backend
 from auditlib.build_backend import (
     BuildBackendError,
     load_build_backend_lock,
@@ -116,3 +119,43 @@ def test_wheelhouse_validation_pins_canonical_path_across_symlink_retarget(
     assert provision.wheelhouse == first_wheelhouse.resolve(strict=True)
     assert provision.wheel_path == first_wheel.resolve(strict=True)
     assert provision.wheel_path.read_bytes() == b"trusted locked wheel"
+
+
+def test_purge_fails_before_mutation_without_secure_dir_fd_support(
+    tmp_path, monkeypatch
+):
+    wheelhouse = tmp_path / "wheelhouse"
+    wheelhouse.mkdir()
+    wheel = wheelhouse / "setuptools-83.0.0-py3-none-any.whl"
+    wheel.write_bytes(b"fixture wheel")
+    digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    provision = validate_build_backend_wheelhouse(
+        wheelhouse,
+        _lock(tmp_path / "lock.txt", digest),
+    )
+    audit_root = tmp_path / "audit"
+    environment_root = audit_root / "venv"
+    site_packages = (
+        environment_root / "Lib" / "site-packages"
+        if os.name == "nt"
+        else environment_root
+        / "lib"
+        / f"python{sys.version_info.major}.{sys.version_info.minor}"
+        / "site-packages"
+    )
+    site_packages.mkdir(parents=True)
+    inherited_trace = site_packages / "distutils-precedence.pth"
+    inherited_trace.write_text("INERT_PTH_PLACEHOLDER\n", encoding="utf-8")
+    monkeypatch.setattr(build_backend.os, "supports_dir_fd", frozenset())
+
+    result = build_backend.purge_build_backend_install_target(
+        provision,
+        environment_root,
+        audit_root,
+    )
+
+    assert result.valid is False
+    assert "platform lacks required secure directory operations" in result.message
+    assert inherited_trace.read_text(encoding="utf-8") == (
+        "INERT_PTH_PLACEHOLDER\n"
+    )

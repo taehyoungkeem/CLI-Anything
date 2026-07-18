@@ -12,6 +12,7 @@ import pytest
 
 import audit_assets
 from audit_assets import main as audit_main
+from auditlib import build_backend
 from auditlib.execution import ExecutionResult
 from auditlib.models import OutcomeCategory, Status
 
@@ -366,6 +367,51 @@ def test_installed_tier_rejects_wrong_wheel_hash_before_spawn(
     assert not spawn_marker.exists()
 
 
+def test_installed_tier_rejects_missing_secure_dir_fd_before_spawn(
+    tmp_path, monkeypatch
+):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    _minimal_harness(repo_root)
+    codex_home.mkdir()
+    wheelhouse, lock = _wheelhouse_and_lock(tmp_path)
+    monkeypatch.setattr(audit_assets, "BUILD_BACKEND_LOCK_PATH", lock)
+
+    def unsupported_platform() -> None:
+        raise build_backend.BuildBackendError(
+            "platform lacks required secure directory operations"
+        )
+
+    monkeypatch.setattr(
+        audit_assets,
+        "validate_build_backend_purge_platform",
+        unsupported_platform,
+        raising=False,
+    )
+    spawn_marker = tmp_path / "spawned"
+
+    def unexpected_spawn(*args, **kwargs):
+        spawn_marker.touch()
+        raise OSError("must not spawn")
+
+    monkeypatch.setattr("auditlib.execution.subprocess.Popen", unexpected_spawn)
+    json_out = tmp_path / "audit.json"
+    args = _cli_args(repo_root, codex_home, json_out, tmp_path / "audit.md")
+    args.extend(["--build-backend-wheelhouse", str(wheelhouse)])
+
+    audit_main(args)
+
+    installed = [
+        check
+        for check in json.loads(json_out.read_text(encoding="utf-8"))["checks"]
+        if check["profile"] == "installed"
+    ]
+    assert len(installed) == 1
+    assert installed[0]["check_id"] == "installed-build-backend-preflight"
+    assert "secure directory operations" in installed[0]["message"]
+    assert not spawn_marker.exists()
+
+
 def test_installed_tier_uses_hash_locked_wheelhouse_and_reaches_real_help(
     tmp_path, monkeypatch
 ):
@@ -396,6 +442,7 @@ def test_installed_tier_uses_hash_locked_wheelhouse_and_reaches_real_help(
         **kwargs,
     ):
         if probe_id in {
+            "installed-environment",
             "installed-build-backend",
             "editable-install",
             "installed-console-command",
@@ -442,6 +489,7 @@ def test_installed_tier_uses_hash_locked_wheelhouse_and_reaches_real_help(
     assert "--no-compile" in installed["editable-install"]["command"]
     assert "--no-build-isolation" in installed["editable-install"]["command"]
     assert no_bytecode == {
+        "installed-environment": True,
         "installed-build-backend": True,
         "editable-install": True,
         "installed-console-command": True,
@@ -450,7 +498,7 @@ def test_installed_tier_uses_hash_locked_wheelhouse_and_reaches_real_help(
     assert "127.0.0.1:1" not in report_text
 
 
-def test_executable_pth_is_purged_before_child_python_starts(
+def test_inert_known_pth_is_absent_before_backend_probe(
     tmp_path, monkeypatch
 ):
     repo_root = tmp_path / "repo"
@@ -459,11 +507,13 @@ def test_executable_pth_is_purged_before_child_python_starts(
     codex_home.mkdir()
     wheelhouse, lock = _wheelhouse_and_lock(tmp_path)
     monkeypatch.setattr(audit_assets, "BUILD_BACKEND_LOCK_PATH", lock)
-    side_effect = tmp_path / "pth-side-effect"
     original_probe = audit_assets._run_declared_probe
-    trace_absent_before_backend = False
+    call_order: list[str] = []
 
-    def plant_executable_pth(
+    class BackendProbeIntercepted(RuntimeError):
+        pass
+
+    def plant_inert_pth(
         asset,
         probe_id,
         command,
@@ -471,12 +521,93 @@ def test_executable_pth_is_purged_before_child_python_starts(
         environment,
         **kwargs,
     ):
-        nonlocal trace_absent_before_backend
         if probe_id == "installed-build-backend":
             environment_root = Path(command[0]).parent.parent
-            trace_absent_before_backend = not os.path.lexists(
+            assert not os.path.lexists(
                 _test_site_packages(environment_root)
                 / "distutils-precedence.pth"
+            )
+            call_order.append("backend-probe-after-purge")
+            raise BackendProbeIntercepted
+        result = original_probe(
+            asset,
+            probe_id,
+            command,
+            timeout,
+            environment,
+            **kwargs,
+        )
+        if probe_id == "installed-environment" and result.status is Status.PASS:
+            environment_root = Path(command[-1])
+            inherited_pth = (
+                _test_site_packages(environment_root)
+                / "distutils-precedence.pth"
+            )
+            inherited_pth.write_text(
+                "INERT_PTH_PLACEHOLDER\n",
+                encoding="utf-8",
+            )
+            call_order.append("inert-pth-planted")
+        return result
+
+    monkeypatch.setattr(
+        audit_assets,
+        "_run_declared_probe",
+        plant_inert_pth,
+    )
+    json_out = tmp_path / "audit.json"
+    args = _cli_args(repo_root, codex_home, json_out, tmp_path / "audit.md")
+    args.extend(["--build-backend-wheelhouse", str(wheelhouse)])
+
+    with pytest.raises(BackendProbeIntercepted):
+        audit_main(args)
+
+    assert call_order == ["inert-pth-planted", "backend-probe-after-purge"]
+
+
+def test_unknown_inert_pth_blocks_before_backend_probe_without_deletion(
+    tmp_path, monkeypatch
+):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    _minimal_harness(repo_root)
+    codex_home.mkdir()
+    wheelhouse, lock = _wheelhouse_and_lock(tmp_path)
+    monkeypatch.setattr(audit_assets, "BUILD_BACKEND_LOCK_PATH", lock)
+    original_probe = audit_assets._run_declared_probe
+    original_purge = audit_assets.purge_build_backend_install_target
+    child_probe_called = False
+    unknown_present_after_purge = False
+
+    def observe_unknown_after_purge(provision, environment_root, temporary_root):
+        nonlocal unknown_present_after_purge
+        result = original_purge(provision, environment_root, temporary_root)
+        unknown_present_after_purge = os.path.lexists(
+            _test_site_packages(environment_root) / "unknown-audit.pth"
+        )
+        return result
+
+    def plant_unknown_pth(
+        asset,
+        probe_id,
+        command,
+        timeout,
+        environment,
+        **kwargs,
+    ):
+        nonlocal child_probe_called
+        if probe_id == "installed-build-backend":
+            child_probe_called = True
+            return ExecutionResult(
+                tuple(command),
+                Status.FAIL,
+                None,
+                0.0,
+                "",
+                "",
+                "mocked backend probe must not be called",
+                "unisolated/user-trusted",
+                False,
             )
         result = original_probe(
             asset,
@@ -488,21 +619,21 @@ def test_executable_pth_is_purged_before_child_python_starts(
         )
         if probe_id == "installed-environment" and result.status is Status.PASS:
             environment_root = Path(command[-1])
-            executable_pth = (
-                _test_site_packages(environment_root)
-                / "distutils-precedence.pth"
-            )
-            executable_pth.write_text(
-                "import pathlib; "
-                f"pathlib.Path({str(side_effect)!r}).touch()\n",
+            (_test_site_packages(environment_root) / "unknown-audit.pth").write_text(
+                "INERT_UNKNOWN_PTH_PLACEHOLDER\n",
                 encoding="utf-8",
             )
         return result
 
     monkeypatch.setattr(
         audit_assets,
+        "purge_build_backend_install_target",
+        observe_unknown_after_purge,
+    )
+    monkeypatch.setattr(
+        audit_assets,
         "_run_declared_probe",
-        plant_executable_pth,
+        plant_unknown_pth,
     )
     json_out = tmp_path / "audit.json"
     args = _cli_args(repo_root, codex_home, json_out, tmp_path / "audit.md")
@@ -515,11 +646,140 @@ def test_executable_pth_is_purged_before_child_python_starts(
         for check in json.loads(json_out.read_text(encoding="utf-8"))["checks"]
         if check["profile"] == "installed"
     }
-    assert trace_absent_before_backend is True
-    assert side_effect.exists() is False
-    assert installed["installed-build-backend"]["status"] == "PASS"
-    assert installed["editable-install"]["status"] == "PASS"
-    assert installed["installed-console-command"]["status"] == "PASS"
+    assert unknown_present_after_purge is True
+    assert child_probe_called is False
+    assert installed["installed-build-backend"]["status"] == "FAIL"
+    assert "unknown-audit.pth" in installed["installed-build-backend"]["message"]
+    assert installed["editable-install"]["status"] == "BLOCKED"
+
+
+def test_parent_symlink_race_cannot_escape_anchor_or_reach_backend_probe(
+    tmp_path, monkeypatch
+):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    _minimal_harness(repo_root)
+    codex_home.mkdir()
+    wheelhouse, lock = _wheelhouse_and_lock(tmp_path)
+    monkeypatch.setattr(audit_assets, "BUILD_BACKEND_LOCK_PATH", lock)
+    original_probe = audit_assets._run_declared_probe
+    original_open_directory = build_backend._open_directory_no_follow
+    outside_environment = tmp_path / "outside-venv"
+    state: dict[str, object] = {"swapped": False}
+    child_probe_called = False
+
+    def swap_environment_to_symlink() -> None:
+        environment_root = state["environment_root"]
+        assert isinstance(environment_root, Path)
+        environment_root.rename(outside_environment)
+        environment_root.symlink_to(
+            outside_environment,
+            target_is_directory=True,
+        )
+        state["swapped"] = True
+
+    def racing_open_directory(path: Path, *, dir_fd: int | None = None) -> int:
+        candidate = Path(path)
+        if state.get("armed") and not state["swapped"] and dir_fd is None:
+            audit_root = state["audit_root"]
+            canonical_site = state["canonical_site"]
+            assert isinstance(audit_root, Path)
+            assert isinstance(canonical_site, Path)
+            if candidate == audit_root:
+                descriptor = original_open_directory(path, dir_fd=dir_fd)
+                swap_environment_to_symlink()
+                return descriptor
+            if candidate == canonical_site:
+                swap_environment_to_symlink()
+        return original_open_directory(path, dir_fd=dir_fd)
+
+    def arm_parent_race(
+        asset,
+        probe_id,
+        command,
+        timeout,
+        environment,
+        **kwargs,
+    ):
+        nonlocal child_probe_called
+        if probe_id == "installed-build-backend":
+            child_probe_called = True
+            return ExecutionResult(
+                tuple(command),
+                Status.FAIL,
+                None,
+                0.0,
+                "",
+                "",
+                "mocked backend probe must not be called",
+                "unisolated/user-trusted",
+                False,
+            )
+        result = original_probe(
+            asset,
+            probe_id,
+            command,
+            timeout,
+            environment,
+            **kwargs,
+        )
+        if probe_id == "installed-environment" and result.status is Status.PASS:
+            environment_root = Path(command[-1])
+            requested_audit = environment_root.parent.absolute()
+            audit_root = requested_audit.resolve(strict=True)
+            relative_environment = environment_root.absolute().relative_to(
+                requested_audit
+            )
+            canonical_environment = audit_root.joinpath(*relative_environment.parts)
+            canonical_site = _test_site_packages(canonical_environment)
+            inherited_pth = (
+                _test_site_packages(environment_root)
+                / "distutils-precedence.pth"
+            )
+            inherited_pth.write_text(
+                "INERT_RACE_PTH_PLACEHOLDER\n", encoding="utf-8"
+            )
+            state.update(
+                {
+                    "armed": True,
+                    "environment_root": environment_root,
+                    "audit_root": audit_root,
+                    "canonical_site": canonical_site,
+                }
+            )
+        return result
+
+    monkeypatch.setattr(
+        build_backend,
+        "_open_directory_no_follow",
+        racing_open_directory,
+    )
+    monkeypatch.setattr(
+        audit_assets,
+        "_run_declared_probe",
+        arm_parent_race,
+    )
+    json_out = tmp_path / "audit.json"
+    args = _cli_args(repo_root, codex_home, json_out, tmp_path / "audit.md")
+    args.extend(["--build-backend-wheelhouse", str(wheelhouse)])
+
+    audit_main(args)
+
+    outside_trace = (
+        _test_site_packages(outside_environment) / "distutils-precedence.pth"
+    )
+    installed = {
+        check["check_id"]: check
+        for check in json.loads(json_out.read_text(encoding="utf-8"))["checks"]
+        if check["profile"] == "installed"
+    }
+    assert state["swapped"] is True
+    assert outside_trace.read_text(encoding="utf-8") == (
+        "INERT_RACE_PTH_PLACEHOLDER\n"
+    )
+    assert child_probe_called is False
+    assert installed["installed-build-backend"]["status"] == "FAIL"
+    assert installed["editable-install"]["status"] == "BLOCKED"
 
 
 def test_nested_links_are_purged_without_touching_outside_before_backend(

@@ -17,6 +17,7 @@ from auditlib.build_backend import (
     BuildBackendError,
     BuildBackendProvision,
     purge_build_backend_install_target,
+    validate_build_backend_purge_platform,
     validate_build_backend_wheelhouse,
     verify_installed_build_backend,
 )
@@ -163,6 +164,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.build_backend_wheelhouse,
                 BUILD_BACKEND_LOCK_PATH,
             )
+            validate_build_backend_purge_platform()
         except BuildBackendError as error:
             operational_preflight_passed = False
             checks.append(_installed_preflight_failure(error))
@@ -532,7 +534,7 @@ def _installed_checks(
                 "installed-environment",
                 create_command,
                 timeout,
-                _execution_environment(),
+                _execution_environment({"PYTHONDONTWRITEBYTECODE": "1"}),
                 allow_unisolated=allow_unisolated,
                 read_only=False,
             )
