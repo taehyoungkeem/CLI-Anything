@@ -4,6 +4,7 @@ import json
 import pytest
 
 from auditlib.artifacts import AuditArtifactError, parse_audit_report
+from auditlib.discovery import HarnessAsset, SkillAsset
 from auditlib.models import (
     Asset,
     AuditReport,
@@ -65,11 +66,83 @@ def _reserved_global_check(*, success: bool = False) -> CheckResult:
     )
 
 
+def _report_for_asset(asset: Asset) -> dict[str, object]:
+    report = AuditReport(
+        [asset],
+        [
+            CheckResult(
+                asset.asset_id,
+                "schema-round-trip",
+                "inventory-integrity",
+                Status.PASS,
+                Severity.INFO,
+                True,
+                "ok",
+                tier=1,
+                owner=asset.owner,
+            )
+        ],
+    )
+    return json.loads(render_json(report))
+
+
 def test_parse_audit_report_round_trips_the_strict_schema():
     payload = _payload()
 
     parsed = parse_audit_report(payload, source="fixture.json")
 
+    assert parsed.to_dict() == payload
+
+
+@pytest.mark.parametrize(
+    "asset",
+    [
+        SkillAsset(
+            asset_id="skill:alpha",
+            kind="skill",
+            path="/repo/skills/alpha",
+            owner="repository",
+            required_profile="agent-skills-standard",
+            resolved_path="/repo/skills/alpha",
+            source_root="/repo/skills",
+            is_symlink=False,
+            broken_symlink=False,
+            content_hash="skill-hash",
+            symlink_paths=("/repo/skills/alpha/reference",),
+        ),
+        HarnessAsset(
+            asset_id="harness:alpha",
+            kind="harness",
+            path="/repo/alpha/agent-harness",
+            owner="repository",
+            package_name="alpha",
+            resolved_path="/repo/alpha/agent-harness",
+            setup_path="/repo/alpha/agent-harness/setup.py",
+            content_hash="harness-hash",
+            source_root="/repo",
+            distribution_name="cli-anything-alpha",
+            declared_version="1.0.0",
+            python_requires=">=3.10",
+            entry_point="cli-anything-alpha=cli_anything.alpha.cli:main",
+            dependencies=("click>=8",),
+            test_files=("/repo/alpha/agent-harness/tests/test_core.py",),
+            canonical_skill="/repo/skills/cli-anything-alpha/SKILL.md",
+            packaged_skill="/repo/alpha/agent-harness/skills/SKILL.md",
+            backend_type="python-module",
+            package_candidates=("alpha",),
+            setup_errors=(),
+            is_symlink=False,
+            broken_symlink=False,
+            symlink_paths=(),
+        ),
+    ],
+)
+def test_parse_preserves_discovered_asset_metadata(asset):
+    payload = _report_for_asset(asset)
+
+    parsed = parse_audit_report(payload, source="fixture.json")
+
+    assert type(parsed.assets[0]) is type(asset)
     assert parsed.to_dict() == payload
 
 

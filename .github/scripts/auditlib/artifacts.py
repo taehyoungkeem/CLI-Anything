@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from .discovery import HarnessAsset, SkillAsset
 from .models import (
     Asset,
     AuditReport,
@@ -19,8 +20,43 @@ from .models import (
 
 
 _REPORT_FIELDS = frozenset({"assets", "checks", "exit_code"})
-_ASSET_FIELDS = frozenset(
+_BASE_ASSET_FIELDS = frozenset(
     {"asset_id", "kind", "logical_id", "owner", "path", "editable"}
+)
+_SKILL_ASSET_FIELDS = _BASE_ASSET_FIELDS | frozenset(
+    {
+        "broken_symlink",
+        "content_hash",
+        "is_symlink",
+        "required_profile",
+        "resolved_path",
+        "source_root",
+        "symlink_paths",
+    }
+)
+_HARNESS_ASSET_FIELDS = _BASE_ASSET_FIELDS | frozenset(
+    {
+        "backend_type",
+        "broken_symlink",
+        "canonical_skill",
+        "content_hash",
+        "declared_version",
+        "dependencies",
+        "distribution_name",
+        "entry_point",
+        "is_symlink",
+        "package_candidates",
+        "package_name",
+        "packaged_skill",
+        "python_requires",
+        "resolved_path",
+        "resolved_root",
+        "setup_errors",
+        "setup_path",
+        "source_root",
+        "symlink_paths",
+        "test_files",
+    }
 )
 _CHECK_FIELDS = frozenset(
     {
@@ -148,6 +184,124 @@ def _optional_string(
     return value
 
 
+def _string_array(
+    row: Mapping[str, object],
+    field: str,
+    label: str,
+    source: str,
+    *,
+    nullable: bool = False,
+) -> tuple[str, ...] | None:
+    value = row.get(field)
+    if value is None and nullable:
+        return None
+    if not isinstance(value, list) or not all(
+        isinstance(item, str) for item in value
+    ):
+        suffix = " or null" if nullable else ""
+        raise _error(
+            source,
+            f"{label} {field} must be an array of strings{suffix}",
+        )
+    return tuple(value)
+
+
+def _boolean(
+    row: Mapping[str, object], field: str, label: str, source: str
+) -> bool:
+    value = row.get(field)
+    if not isinstance(value, bool):
+        raise _error(source, f"{label} {field} must be a boolean")
+    return value
+
+
+def _parse_asset(
+    row: Mapping[str, object], *, label: str, source: str
+) -> Asset:
+    actual_fields = frozenset(row)
+    kind = _nonempty_string(row, "kind", label, source)
+    if actual_fields == _BASE_ASSET_FIELDS:
+        expected_fields = _BASE_ASSET_FIELDS
+        asset_type = Asset
+    elif kind == "skill":
+        expected_fields = _SKILL_ASSET_FIELDS
+        asset_type = SkillAsset
+    elif kind == "harness":
+        expected_fields = _HARNESS_ASSET_FIELDS
+        asset_type = HarnessAsset
+    else:
+        expected_fields = _BASE_ASSET_FIELDS
+        asset_type = Asset
+    _fields(row, expected_fields, "asset", source)
+
+    asset_id = _nonempty_string(row, "asset_id", label, source)
+    logical_id = _nonempty_string(row, "logical_id", label, source)
+    owner = _nonempty_string(row, "owner", label, source)
+    path = _nonempty_string(row, "path", label, source)
+    editable = row.get("editable")
+    expected_editable = owner in {"personal", "repository"}
+    if not isinstance(editable, bool) or editable is not expected_editable:
+        raise _error(
+            source,
+            f"asset {asset_id} editable must be {expected_editable} for {owner}",
+        )
+    if asset_type is Asset:
+        return Asset(asset_id, kind, path, owner, logical_id=logical_id)
+
+    values = dict(row)
+    values.pop("editable")
+    if asset_type is SkillAsset:
+        _nonempty_string(row, "required_profile", label, source)
+        _nonempty_string(row, "resolved_path", label, source)
+        _nonempty_string(row, "source_root", label, source)
+        _boolean(row, "is_symlink", label, source)
+        _boolean(row, "broken_symlink", label, source)
+        _optional_string(row, "content_hash", label, source)
+        values["symlink_paths"] = _string_array(
+            row, "symlink_paths", label, source
+        )
+        try:
+            return SkillAsset(**values)
+        except (TypeError, ValueError) as error:
+            raise _error(
+                source, f"{label} is not a valid skill asset: {error}"
+            ) from error
+
+    for field in ("resolved_path", "resolved_root", "source_root"):
+        _nonempty_string(row, field, label, source)
+    for field in (
+        "setup_path",
+        "content_hash",
+        "package_name",
+        "distribution_name",
+        "declared_version",
+        "python_requires",
+        "entry_point",
+        "canonical_skill",
+        "packaged_skill",
+        "backend_type",
+    ):
+        value = _optional_string(row, field, label, source)
+        if field in {"setup_path", "content_hash"} and value is None:
+            raise _error(source, f"{label} {field} must be a string")
+    _boolean(row, "is_symlink", label, source)
+    _boolean(row, "broken_symlink", label, source)
+    _string_array(row, "dependencies", label, source, nullable=True)
+    for field in (
+        "test_files",
+        "package_candidates",
+        "setup_errors",
+        "symlink_paths",
+    ):
+        _string_array(row, field, label, source)
+    try:
+        return HarnessAsset.from_dict(values)
+    except (TypeError, ValueError) as error:
+        raise _error(
+            source, f"{label} is not a valid harness asset: {error}"
+        ) from error
+
+
 def parse_audit_report(
     payload: object, *, source: str = "audit report"
 ) -> AuditReport:
@@ -170,8 +324,8 @@ def parse_audit_report(
     owners: dict[str, str] = {}
     for index, row in enumerate(raw_assets):
         label = f"asset[{index}]"
-        _fields(row, _ASSET_FIELDS, "asset", source)
-        asset_id = _nonempty_string(row, "asset_id", label, source)
+        asset = _parse_asset(row, label=label, source=source)
+        asset_id = asset.asset_id
         if asset_id.startswith("audit:"):
             raise _error(
                 source,
@@ -179,27 +333,8 @@ def parse_audit_report(
             )
         if asset_id in owners:
             raise _error(source, f"duplicate asset_id: {asset_id}")
-        kind = _nonempty_string(row, "kind", label, source)
-        logical_id = _nonempty_string(row, "logical_id", label, source)
-        owner = _nonempty_string(row, "owner", label, source)
-        path = _nonempty_string(row, "path", label, source)
-        editable = row.get("editable")
-        expected_editable = owner in {"personal", "repository"}
-        if not isinstance(editable, bool) or editable is not expected_editable:
-            raise _error(
-                source,
-                f"asset {asset_id} editable must be {expected_editable} for {owner}",
-            )
-        owners[asset_id] = owner
-        assets.append(
-            Asset(
-                asset_id,
-                kind,
-                path,
-                owner,
-                logical_id=logical_id,
-            )
-        )
+        owners[asset_id] = asset.owner
+        assets.append(asset)
 
     checks: list[CheckResult] = []
     for index, row in enumerate(raw_checks):
