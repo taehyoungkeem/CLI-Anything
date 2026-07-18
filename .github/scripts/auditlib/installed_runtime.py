@@ -885,7 +885,7 @@ def run_installed_checks(
             if unsafe is not None:
                 checks.extend(
                     [
-                        _blocked(
+                        _failed(
                             asset,
                             "editable-install",
                             "installed",
@@ -900,7 +900,7 @@ def run_installed_checks(
                             "editable install was not safely available",
                             execution_context=context,
                             tier=2,
-                            outcome=OutcomeCategory.UNSAFE_SOURCE,
+                            outcome=OutcomeCategory.POLICY_BLOCKED,
                         ),
                         *_blocked_installed_followups(
                             asset,
@@ -911,7 +911,7 @@ def run_installed_checks(
                             ),
                             "editable install was not safely available",
                             context,
-                            OutcomeCategory.UNSAFE_SOURCE,
+                            OutcomeCategory.POLICY_BLOCKED,
                         ),
                     ]
                 )

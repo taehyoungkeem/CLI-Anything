@@ -107,6 +107,14 @@ TRACEBACK_BLOCK_PATTERN = re.compile(
     r"(?ms)^Traceback \(most recent call last\):\n"
     r"(?P<body>.*?)(?=^Traceback \(most recent call last\):\n|\Z)"
 )
+_BLOCKED_OUTCOMES = frozenset(
+    {
+        OutcomeCategory.POLICY_BLOCKED,
+        OutcomeCategory.MISSING_BUILD_BACKEND,
+        OutcomeCategory.MISSING_RUNTIME_PYTHON_DEPENDENCY,
+        OutcomeCategory.MISSING_EXTERNAL_EXECUTABLE,
+    }
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1372,6 +1380,11 @@ def _blocked(
     tier: int | None = None,
     outcome: OutcomeCategory | None = None,
 ) -> CheckResult:
+    blocked_outcome = (
+        outcome
+        if outcome in _BLOCKED_OUTCOMES
+        else OutcomeCategory.POLICY_BLOCKED
+    )
     return CheckResult(
         asset.asset_id,
         check_id,
@@ -1386,10 +1399,8 @@ def _blocked(
         duration_seconds=0.0,
         evidence_method="policy-preflight",
         evidence_summary=message,
-        remediation_hint=_remediation_hint(
-            Status.BLOCKED, outcome or OutcomeCategory.POLICY_BLOCKED
-        ),
-        outcome=outcome or OutcomeCategory.POLICY_BLOCKED,
+        remediation_hint=_remediation_hint(Status.BLOCKED, blocked_outcome),
+        outcome=blocked_outcome,
     )
 
 

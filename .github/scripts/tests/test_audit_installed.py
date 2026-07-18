@@ -14,6 +14,7 @@ import pytest
 import audit_assets
 from audit_assets import main as audit_main
 from auditlib import build_backend
+from auditlib.artifacts import parse_audit_report
 from auditlib.execution import ExecutionResult
 from auditlib.models import OutcomeCategory, Status
 
@@ -1499,15 +1500,20 @@ def test_installed_tier_classifies_unsafe_setup_without_installing_it(
 
     audit_main(args)
 
+    payload = json.loads(json_out.read_text(encoding="utf-8"))
+    parse_audit_report(payload, source="unsafe-installed-setup.json")
     unsafe = [
         check
-        for check in json.loads(json_out.read_text(encoding="utf-8"))["checks"]
+        for check in payload["checks"]
         if check["profile"] == "installed"
         and check["check_id"] in {"editable-install", "installed-console-command"}
     ]
     assert len(unsafe) == 2
-    assert all(check["status"] == "BLOCKED" for check in unsafe)
-    assert all(check["outcome"] == "unsafe-source" for check in unsafe)
+    by_check = {check["check_id"]: check for check in unsafe}
+    assert by_check["editable-install"]["status"] == "FAIL"
+    assert by_check["editable-install"]["outcome"] == "unsafe-source"
+    assert by_check["installed-console-command"]["status"] == "BLOCKED"
+    assert by_check["installed-console-command"]["outcome"] == "policy-blocked"
     assert all(
         "publish" in check["message"] or "not safely" in check["message"]
         for check in unsafe

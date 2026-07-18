@@ -1011,14 +1011,17 @@ def test_decoy_pip_constant_cannot_become_installed_console_command(
         ]
     )
 
+    payload = json.loads(json_out.read_text(encoding="utf-8"))
+    parse_audit_report(payload, source="decoy-console-metadata.json")
     installed = {
         check["check_id"]: check
-        for check in json.loads(json_out.read_text(encoding="utf-8"))["checks"]
+        for check in payload["checks"]
         if check["profile"] == "installed"
     }
     assert installed["installed-console-command"]["status"] == "FAIL"
     assert installed["installed-console-command"]["command"] == []
     assert installed["installed-tests"]["status"] == "BLOCKED"
+    assert installed["installed-tests"]["outcome"] == "policy-blocked"
 
 
 def test_undeclared_setuptools_import_is_blocked_after_cleanup(
