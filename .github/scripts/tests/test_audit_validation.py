@@ -1157,6 +1157,7 @@ def test_python_310_rejects_an_older_declared_floor(tmp_path):
         ">=3.10rc1,>=3.10",
         ">=3.10rc1,==3.10",
         ">=3.10.dev0,>=3.10",
+        ">3.10rc1,>=3.10",
         "~=3.10",
         "==3.10.*",
         "===3.10",
@@ -1181,7 +1182,21 @@ def test_python_floor_accepts_effective_310_minimum(tmp_path, python_requires):
 
 @pytest.mark.parametrize(
     "python_requires",
-    [">=3.8", ">3.9", ">=3.10rc1", ">=3.10.1", ">=3.11"],
+    [
+        ">=3.8",
+        ">3.9",
+        ">=3.10rc1",
+        ">3.10rc1",
+        ">3.10rc1,!=3.10rc2",
+        ">3.10.dev1",
+        ">3.10.dev1,>=3.10a1",
+        ">3.10a1",
+        ">3.10a1,>=3.10b1",
+        ">3.10b1",
+        ">3.10b1,>=3.10rc1",
+        ">=3.10.1",
+        ">=3.11",
+    ],
 )
 def test_python_floor_rejects_non_310_effective_minimum(tmp_path, python_requires):
     asset, _ = _harness(

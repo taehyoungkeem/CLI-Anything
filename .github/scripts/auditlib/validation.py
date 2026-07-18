@@ -3591,22 +3591,76 @@ def _python_310_is_effective_minimum(specifier: str | None) -> bool:
 def _targets_python_310_prerelease_floor(
     declared: SpecifierSet, target: Version
 ) -> bool:
-    """Reject a 3.10 prerelease lower bound as an effective stable floor."""
+    """Reject effective 3.10 prerelease floors, including strict bounds."""
+    boundaries: list[Version] = []
+    has_prerelease_lower_bound = False
     for clause in declared:
-        if clause.operator not in {">", ">=", "~="}:
-            continue
         try:
             boundary = Version(clause.version.removesuffix(".*"))
         except InvalidVersion:
             continue
-        if (
+        relevant = (
             boundary < target
             and boundary.release[:2] == target.release[:2]
             and (boundary.is_prerelease or boundary.is_devrelease)
-            and declared.contains(boundary, prereleases=True)
-        ):
-            return True
-    return False
+        )
+        if not relevant:
+            continue
+        boundaries.append(boundary)
+        if clause.operator in {">", ">=", "~="}:
+            has_prerelease_lower_bound = True
+    if not has_prerelease_lower_bound:
+        return False
+
+    witnesses = {
+        witness
+        for boundary in boundaries
+        for witness in _python_310_prerelease_witnesses(boundary, target)
+    }
+    return any(
+        witness < target
+        and declared.contains(witness, prereleases=True)
+        for witness in witnesses
+    )
+
+
+def _python_310_prerelease_witnesses(
+    boundary: Version, target: Version
+) -> tuple[Version, ...]:
+    """Return boundary-derived witnesses without assuming a finite rc cap."""
+    base = ".".join(str(part) for part in target.release)
+    witnesses = {boundary}
+    phase = boundary.pre
+    if boundary.dev is not None:
+        if phase is None:
+            witnesses.add(Version(f"{base}.dev{boundary.dev + 1}"))
+            witnesses.add(Version(f"{base}a0"))
+            witnesses.add(Version(f"{base}b0"))
+            witnesses.add(Version(f"{base}rc0"))
+        else:
+            phase_name, phase_number = phase
+            witnesses.add(
+                Version(
+                    f"{base}{phase_name}{phase_number}.dev{boundary.dev + 1}"
+                )
+            )
+            witnesses.add(Version(f"{base}{phase_name}{phase_number}"))
+    elif phase is not None:
+        phase_name, phase_number = phase
+        witnesses.add(Version(f"{base}{phase_name}{phase_number + 1}"))
+
+    if phase is not None:
+        phase_name, _phase_number = phase
+        later_phases = {
+            "a": ("b", "rc"),
+            "b": ("rc",),
+            "rc": (),
+        }
+        witnesses.update(
+            Version(f"{base}{later}0")
+            for later in later_phases.get(phase_name, ())
+        )
+    return tuple(sorted(witnesses))
 
 
 def _stable_release_boundary_probes(
