@@ -488,8 +488,12 @@ def test_progressive_disclosure_references_are_packaged():
 
 def test_root_skill_sync_mirrors_only_packaged_resource_directories(tmp_path, capsys):
     source_dir = _fixture_source(tmp_path)
+    (source_dir / "scripts" / "inspect.py").chmod(0o751)
     sync = _load_script("sync_root_skills")
     _configure_sync(sync, tmp_path)
+    sync.RESOURCE_TARGET_ALIASES = {
+        "cli-anything-demo": ("cli-anything-demo-alias",)
+    }
 
     assert sync.main() == 0
 
@@ -501,22 +505,252 @@ def test_root_skill_sync_mirrors_only_packaged_resource_directories(tmp_path, ca
         source_dir / "scripts" / "inspect.py"
     ).read_bytes()
     assert (mirror / "assets" / "fixture.bin").read_bytes() == b"\x00source-v1\xff"
+    assert (mirror / "scripts" / "inspect.py").stat().st_mode & 0o777 == 0o751
+    alias = tmp_path / "skills" / "cli-anything-demo-alias"
+    assert (alias / "references" / "commands.md").read_bytes() == (
+        source_dir / "references" / "commands.md"
+    ).read_bytes()
+    assert (alias / "assets" / "fixture.bin").read_bytes() == b"\x00source-v1\xff"
     assert not (mirror / "notes.md").exists()
     output = capsys.readouterr().out
     assert "create: skills/cli-anything-demo/SKILL.md" in output
     assert "create: skills/cli-anything-demo/references/commands.md" in output
 
     root_only = _write(mirror / "references" / "root-only.md", "preserve me\n")
+    (mirror / "assets" / "fixture.bin").chmod(0o600)
     (source_dir / "assets" / "fixture.bin").write_bytes(b"\x00source-v2\xff")
 
     assert sync.main() == 0
 
     assert (mirror / "assets" / "fixture.bin").read_bytes() == b"\x00source-v2\xff"
+    assert (mirror / "assets" / "fixture.bin").stat().st_mode & 0o777 == 0o600
+    assert (alias / "assets" / "fixture.bin").read_bytes() == b"\x00source-v2\xff"
     assert root_only.read_text(encoding="utf-8") == "preserve me\n"
     assert (
         "overwrite: skills/cli-anything-demo/assets/fixture.bin"
         in capsys.readouterr().out
     )
+
+
+def test_root_skill_sync_rejects_destination_file_symlink_before_any_write(
+    tmp_path, capsys
+):
+    _fixture_source(tmp_path)
+    mirror = tmp_path / "skills" / "cli-anything-demo"
+    (mirror / "references").mkdir(parents=True)
+    outside = _write(tmp_path / "outside" / "commands.md", "outside sentinel\n")
+    (mirror / "references" / "commands.md").symlink_to(outside)
+    sync = _load_script("sync_root_skills")
+    _configure_sync(sync, tmp_path)
+
+    assert sync.main() == 1
+
+    assert outside.read_text(encoding="utf-8") == "outside sentinel\n"
+    assert not (mirror / "SKILL.md").exists()
+    assert "symlink" in capsys.readouterr().err.lower()
+
+
+def test_root_skill_sync_rejects_destination_parent_symlink_before_any_write(
+    tmp_path, capsys
+):
+    _fixture_source(tmp_path)
+    mirror = tmp_path / "skills" / "cli-anything-demo"
+    mirror.mkdir(parents=True)
+    outside_dir = tmp_path / "outside-references"
+    outside_dir.mkdir()
+    outside = _write(outside_dir / "commands.md", "outside sentinel\n")
+    (mirror / "references").symlink_to(outside_dir, target_is_directory=True)
+    sync = _load_script("sync_root_skills")
+    _configure_sync(sync, tmp_path)
+
+    assert sync.main() == 1
+
+    assert outside.read_text(encoding="utf-8") == "outside sentinel\n"
+    assert not (mirror / "SKILL.md").exists()
+    assert "symlink" in capsys.readouterr().err.lower()
+
+
+def test_root_skill_sync_rejects_root_skills_directory_symlink(tmp_path, capsys):
+    _fixture_source(tmp_path)
+    outside = tmp_path / "outside-root"
+    outside.mkdir()
+    (tmp_path / "skills").symlink_to(outside, target_is_directory=True)
+    sync = _load_script("sync_root_skills")
+    _configure_sync(sync, tmp_path)
+
+    assert sync.main() == 1
+
+    assert list(outside.iterdir()) == []
+    assert "symlink" in capsys.readouterr().err.lower()
+
+
+def test_root_skill_sync_rejects_source_skill_symlink_before_any_write(
+    tmp_path, capsys
+):
+    source_dir = _fixture_source(tmp_path)
+    outside = _write(tmp_path / "outside-skill.md", "outside source\n")
+    (source_dir / "SKILL.md").unlink()
+    (source_dir / "SKILL.md").symlink_to(outside)
+    sync = _load_script("sync_root_skills")
+    _configure_sync(sync, tmp_path)
+
+    assert sync.main() == 1
+
+    assert not (tmp_path / "skills").exists()
+    assert outside.read_text(encoding="utf-8") == "outside source\n"
+    assert "symlink" in capsys.readouterr().err.lower()
+
+
+def test_root_skill_sync_rejects_source_resource_symlink_before_any_write(
+    tmp_path, capsys
+):
+    source_dir = _fixture_source(tmp_path)
+    outside = _write(tmp_path / "outside-resource.md", "outside source\n")
+    resource = source_dir / "references" / "commands.md"
+    resource.unlink()
+    resource.symlink_to(outside)
+    sync = _load_script("sync_root_skills")
+    _configure_sync(sync, tmp_path)
+
+    assert sync.main() == 1
+
+    assert not (tmp_path / "skills").exists()
+    assert outside.read_text(encoding="utf-8") == "outside source\n"
+    assert "symlink" in capsys.readouterr().err.lower()
+
+
+def test_root_skill_sync_rejects_source_resource_parent_symlink_before_any_write(
+    tmp_path, capsys
+):
+    source_dir = _fixture_source(tmp_path)
+    resource = source_dir / "references" / "commands.md"
+    resource.unlink()
+    resource.parent.rmdir()
+    outside_dir = tmp_path / "outside-references"
+    outside = _write(outside_dir / "commands.md", "outside source\n")
+    (source_dir / "references").symlink_to(outside_dir, target_is_directory=True)
+    sync = _load_script("sync_root_skills")
+    _configure_sync(sync, tmp_path)
+
+    assert sync.main() == 1
+
+    assert not (tmp_path / "skills").exists()
+    assert outside.read_text(encoding="utf-8") == "outside source\n"
+    assert "symlink" in capsys.readouterr().err.lower()
+
+
+def test_root_skill_sync_rejects_source_path_component_symlink_before_any_write(
+    tmp_path, capsys
+):
+    real_repo = tmp_path / "repo"
+    _fixture_source(real_repo)
+    software_dir = real_repo / "demo"
+    outside = tmp_path / "outside-software"
+    software_dir.rename(outside)
+    software_dir.symlink_to(outside, target_is_directory=True)
+    sync = _load_script("sync_root_skills")
+    _configure_sync(sync, real_repo)
+
+    assert sync.main() == 1
+
+    assert not (real_repo / "skills").exists()
+    assert "symlink" in capsys.readouterr().err.lower()
+
+
+def test_root_skill_sync_rejects_destination_outside_repository_before_mutation(
+    tmp_path, capsys
+):
+    repo = tmp_path / "repo"
+    _fixture_source(repo)
+    outside = tmp_path / "outside-root"
+    sync = _load_script("sync_root_skills")
+    sync.REPO_ROOT = repo
+    sync.ROOT_SKILLS_DIR = outside
+
+    assert sync.main() == 1
+
+    assert not outside.exists()
+    assert "outside repository" in capsys.readouterr().err.lower()
+
+
+def test_root_skill_sync_replaces_target_swapped_to_symlink_after_preflight(
+    tmp_path, capsys
+):
+    source_dir = _fixture_source(tmp_path)
+    sync = _load_script("sync_root_skills")
+    _configure_sync(sync, tmp_path)
+    assert sync.main() == 0
+    capsys.readouterr()
+    source = source_dir / "references" / "commands.md"
+    _write(source, "# Commands\n\nSource v2.\n")
+    target = (
+        tmp_path
+        / "skills"
+        / "cli-anything-demo"
+        / "references"
+        / "commands.md"
+    )
+    outside = _write(tmp_path / "outside" / "commands.md", "outside sentinel\n")
+    build_plan = sync._build_sync_plan
+
+    def swap_after_preflight(anchor):
+        plan = build_plan(anchor)
+        target.unlink()
+        target.symlink_to(outside)
+        return plan
+
+    with patch.object(sync, "_build_sync_plan", side_effect=swap_after_preflight):
+        assert sync.main() == 0
+
+    assert not target.is_symlink()
+    assert target.read_bytes() == source.read_bytes()
+    assert outside.read_text(encoding="utf-8") == "outside sentinel\n"
+
+
+def test_root_skill_sync_atomic_replace_failure_preserves_original_and_cleans_temp(
+    tmp_path, capsys
+):
+    source_dir = _fixture_source(tmp_path)
+    sync = _load_script("sync_root_skills")
+    _configure_sync(sync, tmp_path)
+    assert sync.main() == 0
+    capsys.readouterr()
+    source = source_dir / "references" / "commands.md"
+    target = (
+        tmp_path
+        / "skills"
+        / "cli-anything-demo"
+        / "references"
+        / "commands.md"
+    )
+    original = target.read_bytes()
+    _write(source, "# Commands\n\nSource v2.\n")
+
+    def fail_replace(_source, _target, *, src_dir_fd=None, dst_dir_fd=None):
+        raise OSError("simulated replace failure")
+
+    with patch("os.replace", new=fail_replace):
+        assert sync.main() == 1
+
+    assert target.read_bytes() == original
+    assert not any(
+        child.name.startswith(".root-skill-sync-") for child in target.parent.iterdir()
+    )
+    assert "simulated replace failure" in capsys.readouterr().err
+
+
+def test_root_skill_sync_fails_before_mutation_without_secure_posix_capabilities(
+    tmp_path, capsys
+):
+    _fixture_source(tmp_path)
+    sync = _load_script("sync_root_skills")
+    _configure_sync(sync, tmp_path)
+
+    with patch.object(sync.os, "O_NOFOLLOW", None):
+        assert sync.main() == 1
+
+    assert not (tmp_path / "skills").exists()
+    assert "secure posix dir-fd" in capsys.readouterr().err.lower()
 
 
 def test_root_skill_validation_reports_source_newer_resource_drift(tmp_path, capsys):
