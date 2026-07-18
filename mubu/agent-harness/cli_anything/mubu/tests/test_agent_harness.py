@@ -1,5 +1,7 @@
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -99,22 +101,28 @@ class AgentHarnessPackagingTests(unittest.TestCase):
         self.assertIn("Copy this file into your CLI package at:", repl_skin)
         self.assertIn("skin.print_goodbye()", repl_skin)
 
-    def test_skill_generator_can_regenerate_skill_from_canonical_harness(self):
-        output_path = HARNESS_ROOT / "tmp-generated-SKILL.md"
-        try:
+    def test_skill_generator_explicit_output_does_not_modify_packaged_skill(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            private_software_root = Path(tmpdir) / SOFTWARE_ROOT.name
+            private_harness = shutil.copytree(HARNESS_ROOT, private_software_root / "agent-harness")
+            packaged_skill = private_harness / "cli_anything" / "mubu" / "skills" / "SKILL.md"
+            packaged_skill.write_bytes(packaged_skill.read_bytes() + b"\n<!-- preserve-private-copy -->\n")
+            packaged_skill_before = packaged_skill.read_bytes()
+            output_path = Path(tmpdir) / "explicit-output" / "SKILL.md"
             result = subprocess.run(
                 [
                     sys.executable,
-                    str(HARNESS_ROOT / "skill_generator.py"),
-                    str(HARNESS_ROOT),
+                    str(private_harness / "skill_generator.py"),
+                    str(private_harness),
                     "--output",
                     str(output_path),
                 ],
-                cwd=HARNESS_ROOT,
+                cwd=private_harness,
                 capture_output=True,
                 text=True,
             )
             self.assertEqual(result.returncode, 0, msg=result.stderr)
+            self.assertEqual(packaged_skill.read_bytes(), packaged_skill_before)
             content = output_path.read_text()
             self.assertIn('name: >-\n  cli-anything-mubu', content)
             self.assertIn("## Command Groups", content)
@@ -130,8 +138,26 @@ class AgentHarnessPackagingTests(unittest.TestCase):
             self.assertNotIn("Workspace/Daily tasks", content)
             self.assertNotIn("Daily tasks resolution", content)
             self.assertIn("## Version\n\n0.1.1", content)
-        finally:
-            output_path.unlink(missing_ok=True)
+
+    def test_skill_generator_default_output_updates_canonical_and_packaged_skill(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            private_software_root = Path(tmpdir) / SOFTWARE_ROOT.name
+            private_harness = shutil.copytree(HARNESS_ROOT, private_software_root / "agent-harness")
+            packaged_skill = private_harness / "cli_anything" / "mubu" / "skills" / "SKILL.md"
+            packaged_skill.write_bytes(b"stale packaged skill\n")
+            canonical_skill = Path(tmpdir) / "skills" / "cli-anything-mubu" / "SKILL.md"
+
+            result = subprocess.run(
+                [sys.executable, str(private_harness / "skill_generator.py"), str(private_harness)],
+                cwd=private_harness,
+                capture_output=True,
+                text=True,
+            )
+
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+            self.assertEqual(result.stdout.strip(), str(canonical_skill))
+            self.assertTrue(canonical_skill.is_file())
+            self.assertEqual(packaged_skill.read_bytes(), canonical_skill.read_bytes())
 
 
 if __name__ == "__main__":

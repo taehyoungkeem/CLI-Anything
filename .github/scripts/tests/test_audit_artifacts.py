@@ -274,6 +274,88 @@ def test_parse_rejects_blocked_success_semantics():
         parse_audit_report(payload, source="fixture.json")
 
 
+_OPERATIONAL_OUTCOMES_BY_STATUS = {
+    Status.PASS: (OutcomeCategory.SUCCESS,),
+    Status.NOT_APPLICABLE: (OutcomeCategory.NOT_APPLICABLE,),
+    Status.FAIL: (
+        OutcomeCategory.EXECUTION_FAILURE,
+        OutcomeCategory.UNSAFE_SOURCE,
+        OutcomeCategory.TIMEOUT,
+        OutcomeCategory.DESCENDANT_PROCESS_LEAK,
+    ),
+    Status.BLOCKED: (
+        OutcomeCategory.POLICY_BLOCKED,
+        OutcomeCategory.MISSING_BUILD_BACKEND,
+        OutcomeCategory.MISSING_RUNTIME_PYTHON_DEPENDENCY,
+        OutcomeCategory.MISSING_EXTERNAL_EXECUTABLE,
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("status", "outcome"),
+    [
+        (status, outcome)
+        for status, allowed in _OPERATIONAL_OUTCOMES_BY_STATUS.items()
+        for outcome in OutcomeCategory
+        if outcome not in allowed
+    ],
+)
+def test_parse_rejects_invalid_operational_status_outcome_pairs(status, outcome):
+    payload = _payload()
+    row = payload["checks"][0]
+    row.update(
+        tier=2,
+        status=status.value,
+        severity=(
+            Severity.ERROR.value
+            if status is Status.FAIL
+            else Severity.WARNING.value
+            if status is Status.BLOCKED
+            else Severity.INFO.value
+        ),
+        outcome=outcome.value,
+    )
+    payload["exit_code"] = int(status is Status.FAIL)
+
+    with pytest.raises(
+        AuditArtifactError,
+        match=f"{status.value}.*{outcome.value}",
+    ):
+        parse_audit_report(payload, source="fixture.json")
+
+
+@pytest.mark.parametrize(
+    ("status", "outcome"),
+    [
+        (status, outcome)
+        for status, allowed in _OPERATIONAL_OUTCOMES_BY_STATUS.items()
+        for outcome in allowed
+    ],
+)
+def test_parse_accepts_valid_operational_status_outcome_pairs(status, outcome):
+    payload = _payload()
+    row = payload["checks"][0]
+    row.update(
+        tier=3,
+        status=status.value,
+        severity=(
+            Severity.ERROR.value
+            if status is Status.FAIL
+            else Severity.WARNING.value
+            if status is Status.BLOCKED
+            else Severity.INFO.value
+        ),
+        outcome=outcome.value,
+    )
+    payload["exit_code"] = int(status is Status.FAIL)
+
+    parsed = parse_audit_report(payload, source="fixture.json")
+
+    assert parsed.checks[0].status is status
+    assert parsed.checks[0].outcome is outcome
+
+
 def test_parse_rejects_audit_namespace_inventory_assets():
     payload = _payload()
     payload["assets"][0]["asset_id"] = "audit:installed-tier"

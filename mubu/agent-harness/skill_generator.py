@@ -413,7 +413,7 @@ def generate_skill_file(harness_path: str, output_path: Optional[str] = None, te
     mirror = harness_root / "cli_anything" / metadata.software_name / "skills" / "SKILL.md"
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(content, encoding="utf-8")
-    if mirror != output:
+    if output_path is None and mirror != output:
         mirror.parent.mkdir(parents=True, exist_ok=True)
         mirror.write_text(content, encoding="utf-8")
     return str(output)

@@ -78,6 +78,26 @@ _CHECK_FIELDS = frozenset(
         "tier",
     }
 )
+_OPERATIONAL_OUTCOMES_BY_STATUS = {
+    Status.PASS: frozenset({OutcomeCategory.SUCCESS}),
+    Status.NOT_APPLICABLE: frozenset({OutcomeCategory.NOT_APPLICABLE}),
+    Status.FAIL: frozenset(
+        {
+            OutcomeCategory.EXECUTION_FAILURE,
+            OutcomeCategory.UNSAFE_SOURCE,
+            OutcomeCategory.TIMEOUT,
+            OutcomeCategory.DESCENDANT_PROCESS_LEAK,
+        }
+    ),
+    Status.BLOCKED: frozenset(
+        {
+            OutcomeCategory.POLICY_BLOCKED,
+            OutcomeCategory.MISSING_BUILD_BACKEND,
+            OutcomeCategory.MISSING_RUNTIME_PYTHON_DEPENDENCY,
+            OutcomeCategory.MISSING_EXTERNAL_EXECUTABLE,
+        }
+    ),
+}
 
 
 class AuditArtifactError(ValueError):
@@ -402,9 +422,10 @@ def parse_audit_report(
             row, "execution_context", f"check {asset_id}", source
         )
         outcome = _optional_string(row, "outcome", f"check {asset_id}", source)
+        outcome_category: OutcomeCategory | None = None
         if outcome is not None:
             try:
-                OutcomeCategory(outcome)
+                outcome_category = OutcomeCategory(outcome)
             except ValueError as error:
                 raise _error(
                     source,
@@ -426,10 +447,14 @@ def parse_audit_report(
                 source,
                 f"operational check {asset_id} must have a structured outcome",
             )
-        if status is Status.BLOCKED and outcome == OutcomeCategory.SUCCESS.value:
+        if (
+            tier in {2, 3}
+            and outcome_category not in _OPERATIONAL_OUTCOMES_BY_STATUS[status]
+        ):
             raise _error(
                 source,
-                f"check {asset_id} cannot pair BLOCKED status with success outcome",
+                f"check {asset_id} cannot pair {status.value} status with "
+                f"{outcome} outcome",
             )
         checks.append(check)
 
