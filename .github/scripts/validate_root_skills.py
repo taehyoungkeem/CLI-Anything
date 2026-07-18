@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import difflib
+import os
+import stat
 import sys
 from pathlib import Path
 
@@ -64,14 +66,59 @@ def _load_sync_helpers():
         "__file__": str(REPO_ROOT / ".github" / "scripts" / "sync_root_skills.py")
     }
     sync_script = REPO_ROOT / ".github" / "scripts" / "sync_root_skills.py"
-    exec(sync_script.read_text(encoding="utf-8"), namespace)
+    exec(_read_repo_file_no_follow(sync_script).decode("utf-8"), namespace)
     return namespace
 
 
+def _read_repo_file_no_follow(path: Path) -> bytes:
+    """Read a repository file only through non-symlink path components."""
+    root = Path(os.path.abspath(os.fspath(REPO_ROOT)))
+    target = Path(os.path.abspath(os.fspath(path)))
+    try:
+        relative = target.relative_to(root)
+    except ValueError as exc:
+        raise OSError(f"path is outside repository: {target}") from exc
+    current = root
+    for component in relative.parts:
+        current = current / component
+        entry = current.lstat()
+        if stat.S_ISLNK(entry.st_mode):
+            raise OSError(f"symlink path component refused: {current}")
+    entry = target.lstat()
+    if not stat.S_ISREG(entry.st_mode):
+        raise OSError(f"non-regular file refused: {target}")
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(target, flags)
+    try:
+        opened = os.fstat(fd)
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or (opened.st_dev, opened.st_ino) != (entry.st_dev, entry.st_ino)
+        ):
+            raise OSError(f"file changed during no-follow read: {target}")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+
+
 def main() -> int:
-    sync = _load_sync_helpers()
-    discover_sources = sync["_discover_sources"]
-    expected_mirror_files = sync["_expected_mirror_files"]
+    try:
+        sync = _load_sync_helpers()
+        repo_anchor = sync["_RepoAnchor"]
+        build_sync_plan = sync["_build_sync_plan"]
+        open_existing_dir = sync["_open_existing_dir"]
+        read_regular_at = sync["_read_regular_at"]
+        safety_error = sync["SyncSafetyError"]
+    except (OSError, UnicodeError) as exc:
+        print(f"Root skills validation refused: {exc}", file=sys.stderr)
+        return 1
 
     # Drift where the mirror holds content the source lacks. Regenerating would
     # delete it, so these must be resolved by editing the source instead.
@@ -79,29 +126,55 @@ def main() -> int:
     # Drift the sync script can safely repair: the source moved ahead.
     stale: list[str] = []
 
-    for source in discover_sources():
-        for source_file, target, expected in expected_mirror_files(source):
-            if not target.is_file():
-                stale.append(
-                    "Missing root skill file for "
-                    f"{source_file.relative_to(REPO_ROOT)}: "
-                    f"expected {target.relative_to(REPO_ROOT)}"
+    try:
+        with repo_anchor(REPO_ROOT) as anchor:
+            plan = build_sync_plan(anchor)
+            for entry in plan:
+                parent_fd = open_existing_dir(
+                    anchor.fd, entry.target_parts[:-1], missing_ok=True
                 )
-                continue
+                if parent_fd is None:
+                    stale.append(
+                        "Missing root skill file for "
+                        f"{entry.source.relative_to(REPO_ROOT)}: "
+                        f"expected {entry.target.relative_to(REPO_ROOT)}"
+                    )
+                    continue
+                try:
+                    try:
+                        actual, _mode = read_regular_at(
+                            parent_fd,
+                            entry.target_parts[-1],
+                            entry.target_parts,
+                        )
+                    except safety_error as exc:
+                        if "missing path" not in str(exc):
+                            raise
+                        actual = None
+                finally:
+                    os.close(parent_fd)
+                if actual is None:
+                    stale.append(
+                        "Missing root skill file for "
+                        f"{entry.source.relative_to(REPO_ROOT)}: "
+                        f"expected {entry.target.relative_to(REPO_ROOT)}"
+                    )
+                    continue
+                if actual == entry.expected:
+                    continue
 
-            actual = target.read_bytes()
-            if actual == expected:
-                continue
-
-            mirror_only = _mirror_only_content(expected, actual)
-            if mirror_only:
-                clobber.append((source_file, target, mirror_only))
-            else:
-                stale.append(
-                    f"Out-of-sync root skill file for "
-                    f"{source_file.relative_to(REPO_ROOT)}: "
-                    f"{target.relative_to(REPO_ROOT)}"
-                )
+                mirror_only = _mirror_only_content(entry.expected, actual)
+                if mirror_only:
+                    clobber.append((entry.source, entry.target, mirror_only))
+                else:
+                    stale.append(
+                        f"Out-of-sync root skill file for "
+                        f"{entry.source.relative_to(REPO_ROOT)}: "
+                        f"{entry.target.relative_to(REPO_ROOT)}"
+                    )
+    except (OSError, safety_error) as exc:
+        print(f"Root skills validation refused: {exc}", file=sys.stderr)
+        return 1
 
     if not clobber and not stale:
         print("Root skills validation passed.")

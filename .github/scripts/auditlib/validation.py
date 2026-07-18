@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import ast
 import importlib
+import os
 import re
 import shutil
+import stat
 import subprocess
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -18,8 +20,16 @@ from urllib.parse import unquote, urlsplit
 
 import yaml
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.version import InvalidVersion, Version
 
-from .discovery import HarnessAsset, SkillAsset, _harness_setup_metadata
+from .discovery import (
+    HarnessAsset,
+    SkillAsset,
+    _harness_setup_metadata,
+    _read_regular_bytes_no_follow,
+    _regular_files_no_follow,
+    read_python_source_no_follow,
+)
 from .models import Asset, CheckResult, Severity, Status
 
 
@@ -63,10 +73,16 @@ BACKEND_HELPER_TERMS = frozenset(
     "config description id info message metadata name status".split()
 )
 MARKDOWN_LINK_PATTERN = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
-CODE_SPAN_PATTERN = re.compile(r"`([^`\n]+)`")
+INLINE_CODE_PATTERN = re.compile(r"(?<!`)(`+)([^`\n]*?)\1(?!`)")
+FENCE_PATTERN = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})")
+PLACEHOLDER_PATH_PATTERN = re.compile(
+    r"(?i)(?:^|[/_.-])x{2,}(?=$|[/_.-])"
+)
 SKILL_RESOURCE_DIRECTORIES = frozenset(
     {"agents", "assets", "references", "resources", "scripts"}
 )
+GENERATED_OUTPUT_NAMES = frozenset({"session.json", "trajectory.json"})
+UNSAFE_REFERENCE_MARKERS = frozenset("${}*?[]<>")
 TRIGGER_DESCRIPTION_PATTERNS = (
     "use when",
     "use this",
@@ -124,6 +140,10 @@ def validate_inventory(
 
     broken = asset.broken_symlink
     is_symlink = asset.is_symlink
+    symlink_paths = tuple(asset.symlink_paths)
+    evidence = ", ".join(symlink_paths[:10])
+    if len(symlink_paths) > 10:
+        evidence += f", … and {len(symlink_paths) - 10} more"
     if broken:
         symlink_status = Status.FAIL
         symlink_message = f"symlink target does not exist: {asset.path}"
@@ -133,8 +153,11 @@ def validate_inventory(
             f"symlink target {resolved} escapes declared owner root {owner_root}"
         )
     elif is_symlink:
-        symlink_status = Status.PASS
-        symlink_message = f"symlink target exists within owner root: {resolved}"
+        symlink_status = Status.FAIL
+        symlink_message = f"asset root is a symbolic link: {evidence or '.'}"
+    elif symlink_paths:
+        symlink_status = Status.FAIL
+        symlink_message = f"asset contains symbolic link(s): {evidence}"
     else:
         symlink_status = Status.PASS
         symlink_message = "asset is not a symlink"
@@ -350,7 +373,9 @@ def infer_harness_capabilities(asset: HarnessAsset) -> frozenset[str]:
     has_default_repl = False
 
     parsed_sources: list[tuple[Path, ast.Module]] = []
-    for source_path in sorted(package_root.rglob("*.py")):
+    for source_path in _regular_files_no_follow(package_root):
+        if source_path.suffix != ".py":
+            continue
         if _is_test_path(source_path, package_root):
             continue
         source = _read_text(source_path)
@@ -441,7 +466,7 @@ def validate_harness(
 
     declared_python = setup_metadata.get("python_requires")
     python_requires = declared_python if isinstance(declared_python, str) else None
-    valid_floor = _python_310_is_supported(python_requires)
+    valid_floor = _python_310_is_effective_minimum(python_requires)
     results.append(
         _harness_result(
             asset,
@@ -450,12 +475,13 @@ def validate_harness(
             Severity.INFO if valid_floor else Severity.ERROR,
             True,
             (
-                f"Python 3.10 satisfies python_requires={python_requires!r}"
+                f"python_requires={python_requires!r} has an effective Python 3.10 minimum"
                 if valid_floor
                 else (
-                    f"Python 3.10 does not satisfy python_requires={python_requires!r}"
+                    "python_requires effective minimum must accept Python 3.10 "
+                    f"and exclude every lower version; found {python_requires!r}"
                     if python_requires is not None
-                    else "setup.py must declare python_requires satisfied by Python 3.10"
+                    else "setup.py must declare an effective Python 3.10 minimum"
                 )
             ),
         )
@@ -682,37 +708,57 @@ def _skill_name_errors(
 
 def _skill_reference_result(asset: SkillAsset) -> CheckResult:
     skill_root = Path(asset.path)
-    markdown_files = (
-        sorted(path for path in skill_root.rglob("*.md") if path.is_file())
-        if skill_root.is_dir()
-        else []
+    markdown_files = sorted(
+        path for path in _regular_files_no_follow(skill_root) if path.suffix == ".md"
     )
     missing: list[str] = []
     escapes: list[str] = []
+    unsafe: list[str] = []
     inspected = 0
-    resolved_root = skill_root.resolve(strict=False)
+    lexical_root = _lexical_absolute(skill_root)
+    managed = asset.owner in {"plugin-managed", "system-managed"}
     for markdown in markdown_files:
         content = _read_text(markdown)
-        for raw_target in _relative_markdown_targets(content):
+        for relative, is_code_span in _markdown_reference_targets(content):
             inspected += 1
-            relative = unquote(urlsplit(raw_target).path)
-            target = (markdown.parent / relative).resolve(strict=False)
+            recognized_target = _recognized_managed_sibling_target(
+                asset, lexical_root, relative
+            )
+            target = recognized_target or _lexical_absolute(
+                (lexical_root if is_code_span else markdown.parent) / relative
+            )
             label = f"{markdown.relative_to(skill_root)} -> {relative}"
-            if not (target == resolved_root or target.is_relative_to(resolved_root)):
-                escapes.append(label)
-            elif not target.exists():
+            anchor = lexical_root
+            if recognized_target is not None:
+                anchor = lexical_root.parent
+            elif not _lexically_within(target, lexical_root):
+                sibling_root = _recognized_managed_sibling_root(
+                    asset, lexical_root, target
+                )
+                if sibling_root is None:
+                    escapes.append(label)
+                    continue
+                anchor = lexical_root.parent
+            state = _no_follow_path_state(anchor, target)
+            if state == "missing":
                 missing.append(label)
+            elif state != "exists":
+                unsafe.append(f"{label} ({state})")
     problems = [
         *(f"missing {value}" for value in sorted(set(missing))),
         *(f"escapes skill root {value}" for value in sorted(set(escapes))),
+        *(f"unsafe {value}" for value in sorted(set(unsafe))),
     ]
+    advisory = bool(problems and managed)
     return _result(
         asset,
         check_id="skill-references",
         profile="agent-skills-standard",
         status=Status.FAIL if problems else Status.PASS,
-        severity=Severity.ERROR if problems else Severity.INFO,
-        required=True,
+        severity=(
+            Severity.WARNING if advisory else Severity.ERROR if problems else Severity.INFO
+        ),
+        required=not advisory,
         message=(
             "; ".join(problems)
             if problems
@@ -722,40 +768,161 @@ def _skill_reference_result(asset: SkillAsset) -> CheckResult:
 
 
 def _relative_markdown_targets(content: str) -> list[str]:
-    raw_targets = list(MARKDOWN_LINK_PATTERN.findall(content))
-    for value in CODE_SPAN_PATTERN.findall(content):
-        candidate = value.strip()
-        parsed = urlsplit(candidate)
-        if parsed.scheme or parsed.netloc or not parsed.path or parsed.path.startswith(("/", "~/")):
-            continue
-        path = Path(unquote(parsed.path))
-        first = path.parts[0] if path.parts else ""
-        if first in SKILL_RESOURCE_DIRECTORIES or path.suffix.lower() in {
-            ".md",
-            ".json",
-            ".py",
-            ".sh",
-            ".yaml",
-            ".yml",
-        }:
-            raw_targets.append(candidate)
+    return list(
+        dict.fromkeys(target for target, _is_code in _markdown_reference_targets(content))
+    )
 
-    targets: list[str] = []
+
+def _markdown_reference_targets(content: str) -> list[tuple[str, bool]]:
+    visible = _without_fenced_code(content)
+    code_targets: list[str] = []
+
+    def mask_code_span(match: re.Match[str]) -> str:
+        candidate = _normalise_reference_target(match.group(2), code_span=True)
+        if candidate is not None:
+            code_targets.append(candidate)
+        return " " * len(match.group(0))
+
+    prose = INLINE_CODE_PATTERN.sub(mask_code_span, visible)
+    raw_targets = list(MARKDOWN_LINK_PATTERN.findall(prose))
+    targets: list[tuple[str, bool]] = []
     for raw in raw_targets:
-        target = raw.strip()
-        if target.startswith("<") and target.endswith(">"):
-            target = target[1:-1]
-        target = target.split(maxsplit=1)[0]
-        parsed = urlsplit(target)
-        if (
-            parsed.scheme
-            or parsed.netloc
-            or not parsed.path
-            or parsed.path.startswith(("/", "~/"))
-        ):
-            continue
-        targets.append(target)
+        target = _normalise_reference_target(raw, code_span=False)
+        if target is not None:
+            targets.append((target, False))
+    targets.extend((target, True) for target in code_targets)
     return list(dict.fromkeys(targets))
+
+
+def _without_fenced_code(content: str) -> str:
+    visible: list[str] = []
+    fence_character = ""
+    fence_length = 0
+    for line in content.splitlines(keepends=True):
+        match = FENCE_PATTERN.match(line)
+        if fence_character:
+            if (
+                match is not None
+                and match.group(1)[0] == fence_character
+                and len(match.group(1)) >= fence_length
+            ):
+                fence_character = ""
+                fence_length = 0
+            continue
+        if match is not None:
+            fence_character = match.group(1)[0]
+            fence_length = len(match.group(1))
+            continue
+        visible.append(line)
+    return "".join(visible)
+
+
+def _normalise_reference_target(raw: str, *, code_span: bool) -> str | None:
+    target = raw.strip()
+    if not target:
+        return None
+    if target.startswith("<") and target.endswith(">"):
+        if code_span:
+            return None
+        target = target[1:-1]
+    else:
+        target = target.split(maxsplit=1)[0]
+    parsed = urlsplit(target)
+    if (
+        parsed.scheme
+        or parsed.netloc
+        or not parsed.path
+        or parsed.path.startswith(("/", "~/"))
+    ):
+        return None
+    path_text = unquote(parsed.path)
+    if (
+        not path_text
+        or "\\" in path_text
+        or "..." in path_text
+        or PLACEHOLDER_PATH_PATTERN.search(path_text) is not None
+        or any(marker in path_text for marker in UNSAFE_REFERENCE_MARKERS)
+    ):
+        return None
+    path = Path(path_text)
+    if path.name in GENERATED_OUTPUT_NAMES:
+        return None
+    if code_span:
+        if any(part in {".", ".."} for part in path.parts):
+            return None
+        first = path.parts[0] if path.parts else ""
+        if path_text != "HARNESS.md" and first not in SKILL_RESOURCE_DIRECTORIES:
+            return None
+    return path_text
+
+
+def _lexical_absolute(path: Path) -> Path:
+    return Path(os.path.abspath(os.path.normpath(os.fspath(path))))
+
+
+def _lexically_within(path: Path, root: Path) -> bool:
+    return path == root or path.is_relative_to(root)
+
+
+def _no_follow_path_state(anchor: Path, target: Path) -> str:
+    anchor = _lexical_absolute(anchor)
+    target = _lexical_absolute(target)
+    if not _lexically_within(target, anchor):
+        return "escape"
+    current = anchor
+    try:
+        anchor_entry = current.lstat()
+    except OSError:
+        return "missing"
+    if stat.S_ISLNK(anchor_entry.st_mode):
+        return "symlink"
+    for component in target.relative_to(anchor).parts:
+        current = current / component
+        try:
+            entry = current.lstat()
+        except OSError:
+            return "missing"
+        if stat.S_ISLNK(entry.st_mode):
+            return "symlink"
+    return "exists"
+
+
+def _recognized_managed_sibling_root(
+    asset: SkillAsset, skill_root: Path, target: Path
+) -> Path | None:
+    if asset.owner not in {"plugin-managed", "system-managed"}:
+        return None
+    collection = skill_root.parent
+    if not _lexically_within(target, collection):
+        return None
+    relative = target.relative_to(collection)
+    if len(relative.parts) < 2 or relative.parts[0] == skill_root.name:
+        return None
+    sibling_root = collection / relative.parts[0]
+    if _no_follow_path_state(collection, sibling_root / "SKILL.md") != "exists":
+        return None
+    return sibling_root
+
+
+def _recognized_managed_sibling_target(
+    asset: SkillAsset, skill_root: Path, relative: str
+) -> Path | None:
+    if asset.owner not in {"plugin-managed", "system-managed"}:
+        return None
+    collection = skill_root.parent
+    parts = Path(relative).parts
+    for index, component in enumerate(parts):
+        if component in {".", "..", skill_root.name}:
+            continue
+        sibling_root = collection / component
+        if _no_follow_path_state(collection, sibling_root / "SKILL.md") != "exists":
+            continue
+        suffix = parts[index + 1 :]
+        if not suffix or any(part in {".", ".."} for part in suffix):
+            return None
+        target = _lexical_absolute(sibling_root.joinpath(*suffix))
+        return target if _lexically_within(target, sibling_root) else None
+    return None
 
 
 def _skill_helper_syntax_result(asset: SkillAsset) -> CheckResult:
@@ -781,7 +948,7 @@ def _skill_helper_syntax_result(asset: SkillAsset) -> CheckResult:
         if suffix == ".py":
             checked += 1
             try:
-                ast.parse(helper.read_text(encoding="utf-8"), filename=str(helper))
+                ast.parse(_read_text(helper), filename=str(helper))
             except (OSError, UnicodeError, SyntaxError) as error:
                 errors.append(f"{relative} syntax error: {error}")
             continue
@@ -1128,14 +1295,18 @@ def _harness_python_syntax_result(
 ) -> CheckResult:
     paths = [Path(asset.setup_path)]
     if package_root is not None:
-        paths.extend(sorted(package_root.rglob("*.py")))
+        paths.extend(
+            path
+            for path in _regular_files_no_follow(package_root)
+            if path.suffix == ".py"
+        )
     errors: list[str] = []
     for path in paths:
         if not path.is_file():
             errors.append(f"missing {path}")
             continue
         try:
-            ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            ast.parse(read_python_source_no_follow(path), filename=str(path))
         except (OSError, UnicodeError, SyntaxError) as error:
             errors.append(f"{_relative_harness_path(asset, path)}: {error}")
     return _harness_result(
@@ -1205,7 +1376,7 @@ def _entry_point_result(
             f"entry point module does not exist: {module_name}",
         )
     try:
-        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+        tree = ast.parse(read_python_source_no_follow(module_path), filename=str(module_path))
     except (OSError, UnicodeError, SyntaxError) as error:
         return _harness_result(
             asset,
@@ -1951,7 +2122,11 @@ def _session_locking_result(
 
 
 def _installed_resolver_result(asset: HarnessAsset) -> CheckResult:
-    test_paths = sorted(Path(asset.path).rglob("test*.py"))
+    test_paths = [
+        path
+        for path in _regular_files_no_follow(Path(asset.path))
+        if path.name.startswith("test") and path.suffix == ".py"
+    ]
     parse_errors: list[str] = []
     for path in test_paths:
         source = _read_text(path)
@@ -2283,8 +2458,8 @@ def _unsafe_tempfile_findings(
 def _production_python_paths(package_root: Path) -> list[Path]:
     return [
         path
-        for path in sorted(package_root.rglob("*.py"))
-        if not _is_test_path(path, package_root)
+        for path in _regular_files_no_follow(package_root)
+        if path.suffix == ".py" and not _is_test_path(path, package_root)
     ]
 
 
@@ -2670,14 +2845,29 @@ def _normalise_capabilities(
     return set(capabilities)
 
 
-def _python_310_is_supported(specifier: str | None) -> bool:
+def _python_310_is_effective_minimum(specifier: str | None) -> bool:
     if specifier is None:
         return False
     try:
         declared = SpecifierSet(specifier)
     except InvalidSpecifier:
         return False
-    return declared.contains("3.10", prereleases=True)
+    target = Version("3.10")
+    if not declared.contains(target, prereleases=True):
+        return False
+
+    for clause in declared:
+        operator = clause.operator
+        version_text = clause.version
+        if operator == "==" and version_text.endswith(".*"):
+            version_text = version_text[:-2]
+        try:
+            lower = Version(version_text)
+        except InvalidVersion:
+            continue
+        if operator in {">=", "~=", "==", "==="} and lower >= target:
+            return True
+    return False
 
 
 def _capability_behavior_result(
@@ -2720,7 +2910,9 @@ def _has_behavior_evidence(
 ) -> bool:
     if package_root is None:
         return False
-    for source_path in sorted(package_root.rglob("*.py")):
+    for source_path in _regular_files_no_follow(package_root):
+        if source_path.suffix != ".py":
+            continue
         if _is_test_path(source_path, package_root) or source_path.name in {
             "__main__.py",
         } or source_path.name.endswith("_cli.py"):
@@ -2753,7 +2945,9 @@ def _definition_matches_capability(name: str, stem: str, capability: str) -> boo
 def _has_backend_evidence(package_root: Path | None) -> bool:
     if package_root is None:
         return False
-    for source_path in sorted(package_root.rglob("*.py")):
+    for source_path in _regular_files_no_follow(package_root):
+        if source_path.suffix != ".py":
+            continue
         if _is_test_path(source_path, package_root):
             continue
         tree = _parse_python(_read_text(source_path))
@@ -2856,7 +3050,9 @@ def _is_placeholder_value(value: ast.expr | None) -> bool:
 
 
 def _has_output_test_evidence(harness_root: Path) -> bool:
-    for test_path in sorted(harness_root.rglob("test*.py")):
+    for test_path in _regular_files_no_follow(harness_root):
+        if not test_path.name.startswith("test") or test_path.suffix != ".py":
+            continue
         tree = _parse_python(_read_text(test_path))
         if tree is None:
             continue
@@ -2935,9 +3131,11 @@ def _is_test_path(path: Path, package_root: Path) -> bool:
 
 def _read_text(path: Path) -> str:
     try:
-        return path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
-        return ""
+        if path.suffix == ".py":
+            return read_python_source_no_follow(path)
+        return _read_regular_bytes_no_follow(path).decode("utf-8")
+    except (OSError, UnicodeError, SyntaxError):
+        return "\0" if path.suffix == ".py" else ""
 
 
 def _result(

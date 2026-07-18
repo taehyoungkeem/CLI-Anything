@@ -8,23 +8,22 @@ import sys
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import patch
-from urllib.parse import unquote, urlsplit
 
 import click
 from click.testing import CliRunner
 
 from auditlib.discovery import SkillAsset, hash_tree
 from auditlib.models import Status
-from auditlib.validation import validate_skill
+from auditlib.validation import (
+    _relative_markdown_targets as _scan_markdown_targets,
+    validate_skill,
+)
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 SCRIPTS_DIR = REPOSITORY_ROOT / ".github" / "scripts"
 ROOT_SKILLS_DIR = REPOSITORY_ROOT / "skills"
 POLICY = {"provider_extensions": {}}
-MARKDOWN_LINK = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
-CODE_SPAN = re.compile(r"`([^`\n]+)`")
-RESOURCE_DIRECTORIES = frozenset({"assets", "references", "resources", "scripts"})
 # These pre-existing UniMol and Mubu docs live outside their portable root-skill
 # packages. Migrating those unrelated skills is outside Task 8; keep this list closed.
 NONBUNDLED_LINK_EXCEPTIONS = frozenset(
@@ -99,40 +98,11 @@ def _relative_markdown_targets(skill_file: Path) -> list[Path]:
     content = skill_file.read_text(encoding="utf-8")
     targets: list[Path] = []
     seen: set[Path] = set()
-    code_span_targets = []
-    for value in CODE_SPAN.findall(content):
-        candidate = value.strip()
-        parsed = urlsplit(candidate)
-        if (
-            parsed.scheme
-            or parsed.netloc
-            or not parsed.path
-            or parsed.path.startswith(("/", "~/"))
-        ):
-            continue
-        path = Path(unquote(parsed.path))
-        first_part = path.parts[0] if path.parts else ""
-        if first_part in RESOURCE_DIRECTORIES or path.suffix.lower() == ".md":
-            code_span_targets.append(candidate)
-
-    raw_targets = MARKDOWN_LINK.findall(content) + code_span_targets
-    for raw_target in raw_targets:
-        target = raw_target.strip()
-        if target.startswith("<") and target.endswith(">"):
-            target = target[1:-1]
-        target = target.split(maxsplit=1)[0]
-        parsed = urlsplit(target)
-        if (
-            parsed.scheme
-            or parsed.netloc
-            or not parsed.path
-            or parsed.path.startswith("/")
-        ):
-            continue
-        exception = (skill_file.parent.name, parsed.path)
+    for target in _scan_markdown_targets(content):
+        exception = (skill_file.parent.name, target)
         if exception in NONBUNDLED_LINK_EXCEPTIONS:
             continue
-        resolved_target = skill_file.parent / unquote(parsed.path)
+        resolved_target = skill_file.parent / target
         if resolved_target not in seen:
             targets.append(resolved_target)
             seen.add(resolved_target)
@@ -319,6 +289,20 @@ def test_resource_reference_extractor_catches_other_relative_markdown_links(tmp_
     assert _relative_markdown_targets(skill_file) == [
         skill_file.parent / "guides" / "missing.md"
     ]
+
+
+def test_root_reference_extractor_ignores_code_examples_and_generated_outputs(
+    tmp_path,
+):
+    skill_file = _write(
+        tmp_path / "fixture" / "SKILL.md",
+        "```markdown\n"
+        "[fenced](references/missing.md)\n"
+        "```\n"
+        "Excel: [Red]($0.00). `session.json` and `output/report.json`.\n",
+    )
+
+    assert _relative_markdown_targets(skill_file) == []
 
 
 def test_nonbundled_relative_link_exceptions_are_explicitly_locked():
@@ -883,6 +867,64 @@ def test_root_skill_validation_reports_source_newer_resource_drift(tmp_path, cap
     error = capsys.readouterr().err
     assert "stale" in error.lower()
     assert "skills/cli-anything-demo/references/commands.md" in error
+
+
+def test_root_skill_validation_passes_safe_synced_fixture(tmp_path, capsys):
+    _fixture_source(tmp_path)
+    sync = _load_script("sync_root_skills")
+    _configure_sync(sync, tmp_path)
+    assert sync.main() == 0
+    capsys.readouterr()
+    validation = _load_script("validate_root_skills")
+    _configure_validation(validation, tmp_path)
+
+    assert validation.main() == 0
+
+    assert "passed" in capsys.readouterr().out.lower()
+
+
+def test_root_skill_validation_rejects_equal_destination_file_symlink(
+    tmp_path, capsys
+):
+    _fixture_source(tmp_path)
+    sync = _load_script("sync_root_skills")
+    _configure_sync(sync, tmp_path)
+    assert sync.main() == 0
+    capsys.readouterr()
+    target = tmp_path / "skills" / "cli-anything-demo" / "SKILL.md"
+    expected = target.read_bytes()
+    outside = tmp_path / "outside" / "SKILL.md"
+    outside.parent.mkdir()
+    outside.write_bytes(expected)
+    target.unlink()
+    target.symlink_to(outside)
+    validation = _load_script("validate_root_skills")
+    _configure_validation(validation, tmp_path)
+
+    assert validation.main() == 1
+
+    assert outside.read_bytes() == expected
+    assert "symlink" in capsys.readouterr().err.lower()
+
+
+def test_root_skill_validation_rejects_source_resource_symlink(
+    tmp_path, capsys
+):
+    source = _fixture_source(tmp_path)
+    resource = source / "references" / "commands.md"
+    expected = resource.read_bytes()
+    outside = tmp_path / "outside" / "commands.md"
+    outside.parent.mkdir()
+    outside.write_bytes(expected)
+    resource.unlink()
+    resource.symlink_to(outside)
+    validation = _load_script("validate_root_skills")
+    _configure_validation(validation, tmp_path)
+
+    assert validation.main() == 1
+
+    assert outside.read_bytes() == expected
+    assert "symlink" in capsys.readouterr().err.lower()
 
 
 def test_root_skill_validation_refuses_mirror_only_resource_content(tmp_path, capsys):

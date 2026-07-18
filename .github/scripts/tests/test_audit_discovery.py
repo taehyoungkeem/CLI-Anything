@@ -53,6 +53,23 @@ def test_detects_broken_skill_directory_symlink(tmp_path):
     assert assets[0].resolved_path == str(missing_target.resolve(strict=False))
 
 
+def test_existing_skill_root_symlink_does_not_read_target_frontmatter(tmp_path):
+    root = tmp_path / "skills"
+    target = tmp_path / "outside" / "target-skill"
+    _write(target / "SKILL.md", "---\nname: outside-secret\n---\n")
+    root.mkdir()
+    link = root / "linked-skill"
+    link.symlink_to(target, target_is_directory=True)
+
+    asset = discover_skills(
+        [SkillRoot(root, owner="personal", required_profile="openai-codex")]
+    )[0]
+
+    assert asset.asset_id == "skill:linked-skill"
+    assert asset.is_symlink is True
+    assert asset.symlink_paths == (".",)
+
+
 def test_cyclic_skill_directory_symlink_is_recorded_and_discovery_continues(tmp_path):
     root = tmp_path / "skills"
     root.mkdir()
@@ -163,6 +180,7 @@ def test_skill_inventory_serializes_all_source_classifications(tmp_path):
         "is_symlink",
         "broken_symlink",
         "content_hash",
+        "symlink_paths",
     }
     for asset_id, (owner, profile, source_root) in expected.items():
         assert records[asset_id]["owner"] == owner
@@ -354,6 +372,7 @@ def test_legacy_harness_record_round_trips_into_deterministic_new_schema(tmp_pat
         "setup_errors",
         "is_symlink",
         "broken_symlink",
+        "symlink_paths",
     )
     assert HarnessAsset.from_dict(record) == asset
 
@@ -368,6 +387,94 @@ def test_tree_hash_changes_when_resource_changes(tmp_path):
     resource.write_text("after\n", encoding="utf-8")
 
     assert hash_tree(skill) != before
+
+
+def test_skill_discovery_records_nested_symlinks_without_hashing_target_bytes(
+    tmp_path,
+):
+    root = tmp_path / "skills"
+    skill = root / "fixture"
+    _write(skill / "SKILL.md", "---\nname: fixture\n---\n")
+    outside = tmp_path / "outside" / "guide.md"
+    _write(outside, "outside-v1\n")
+    linked_file = skill / "references" / "outside.md"
+    linked_file.parent.mkdir()
+    linked_file.symlink_to(outside)
+    broken_dir = skill / "assets" / "broken"
+    broken_dir.parent.mkdir()
+    broken_dir.symlink_to(tmp_path / "missing", target_is_directory=True)
+    cyclic_dir = skill / "scripts" / "cycle"
+    cyclic_dir.parent.mkdir()
+    cyclic_dir.symlink_to(cyclic_dir, target_is_directory=True)
+
+    first = discover_skills(
+        [SkillRoot(root, owner="personal", required_profile="openai-codex")]
+    )[0]
+    outside.write_text("outside-v2\n", encoding="utf-8")
+    second = discover_skills(
+        [SkillRoot(root, owner="personal", required_profile="openai-codex")]
+    )[0]
+
+    assert first.symlink_paths == (
+        "assets/broken",
+        "references/outside.md",
+        "scripts/cycle",
+    )
+    assert first.content_hash == second.content_hash
+    assert first.to_dict()["symlink_paths"] == list(first.symlink_paths)
+
+
+def test_harness_discovery_round_trips_nested_symlink_evidence_without_target_reads(
+    tmp_path,
+):
+    harness = tmp_path / "demo" / "agent-harness"
+    _write(
+        harness / "setup.py",
+        "from setuptools import setup\n"
+        "setup(name='cli-anything-demo', python_requires='>=3.10')\n",
+    )
+    _write(harness / "cli_anything" / "demo" / "__init__.py")
+    outside = tmp_path / "outside.py"
+    _write(outside, "VALUE = 'before'\n")
+    linked = harness / "cli_anything" / "demo" / "linked.py"
+    linked.symlink_to(outside)
+
+    first = discover_harnesses(tmp_path)[0]
+    outside.write_text("VALUE = 'after'\n", encoding="utf-8")
+    second = discover_harnesses(tmp_path)[0]
+
+    assert first.symlink_paths == ("cli_anything/demo/linked.py",)
+    assert first.content_hash == second.content_hash
+    assert HarnessAsset.from_dict(first.to_dict()) == first
+
+
+def test_harness_root_symlink_is_inventoried_without_reading_target_metadata(
+    tmp_path,
+):
+    outside = tmp_path / "outside-harness"
+    _write(
+        outside / "setup.py",
+        "from setuptools import setup\n"
+        "setup(name='outside-secret', python_requires='>=9')\n",
+    )
+    software = tmp_path / "demo"
+    software.mkdir()
+    harness_link = software / "agent-harness"
+    harness_link.symlink_to(outside, target_is_directory=True)
+
+    first = discover_harnesses(tmp_path)[0]
+    (outside / "setup.py").write_text(
+        "from setuptools import setup\n"
+        "setup(name='changed-secret', python_requires='>=8')\n",
+        encoding="utf-8",
+    )
+    second = discover_harnesses(tmp_path)[0]
+
+    assert first.is_symlink is True
+    assert first.symlink_paths == (".",)
+    assert first.distribution_name is None
+    assert first.python_requires is None
+    assert first.content_hash == second.content_hash
 
 
 def test_discovery_does_not_import_target_python(tmp_path):

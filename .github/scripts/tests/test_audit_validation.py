@@ -185,6 +185,31 @@ def test_tier0_reports_symlink_escape_without_stopping_other_checks(tmp_path):
     assert "managed/read-only" in by_id["inventory-ownership"].message
 
 
+def test_tier0_nested_symlink_is_one_bounded_failure_row(tmp_path):
+    root = tmp_path / "skills"
+    skill = root / "fixture"
+    _write(
+        skill / "SKILL.md",
+        "---\nname: fixture\ndescription: Use when testing links.\n---\n",
+    )
+    for index in range(15):
+        link = skill / "references" / f"link-{index:02}.md"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(tmp_path / "missing" / f"{index}.md")
+    asset = discover_skills(
+        [SkillRoot(root, "personal", "openai-codex")]
+    )[0]
+
+    results = validate_inventory(asset, [asset])
+    rows = [row for row in results if row.check_id == "inventory-symlink"]
+
+    assert len(results) == 4
+    assert len(rows) == 1
+    assert rows[0].status is Status.FAIL
+    assert "references/link-00.md" in rows[0].message
+    assert "5 more" in rows[0].message
+
+
 def test_tier0_duplicate_logical_ids_fail_each_qualified_asset(tmp_path):
     first = _skill(
         tmp_path,
@@ -264,7 +289,153 @@ def test_skill_broken_local_reference_is_a_failure_row(tmp_path):
     result = _check(validate_skill(asset, POLICY), "skill-references")
 
     assert result.status is Status.FAIL
+    assert result.required is True
+    assert result.severity is Severity.ERROR
     assert "references/missing.md" in result.message
+
+
+def test_skill_reference_scan_ignores_fences_inline_examples_and_generated_outputs(
+    tmp_path,
+):
+    asset = _skill(
+        tmp_path,
+        "name: fixture-skill\n"
+        "description: Use when validating local references.\n",
+        body=(
+            "```markdown\n"
+            "[fenced](references/missing.md)\n"
+            "`references/also-missing.md`\n"
+            "```\n"
+            "Excel format: [Red]($0.00).\n"
+            "Examples: `session.json`, `output/report.json`, and `<resource>`.\n"
+            "Placeholders: `references/guides/...` and `assets/slide-XX.mjs`.\n"
+            "Template: [generated](references/{name}.md).\n"
+        ),
+    )
+
+    result = _check(validate_skill(asset, POLICY), "skill-references")
+
+    assert result.status is Status.PASS
+
+
+def test_skill_reference_scan_requires_exact_safe_resource_code_span(tmp_path):
+    asset = _skill(
+        tmp_path,
+        "name: fixture-skill\n"
+        "description: Use when validating local references.\n",
+        body="Read `references/missing.md` before continuing.\n",
+    )
+
+    result = _check(validate_skill(asset, POLICY), "skill-references")
+
+    assert result.status is Status.FAIL
+    assert "references/missing.md" in result.message
+
+
+def test_nested_reference_code_span_resolves_from_skill_root(tmp_path):
+    asset = _skill(
+        tmp_path,
+        "name: fixture-skill\n"
+        "description: Use when validating local references.\n",
+    )
+    skill_root = Path(asset.path)
+    _write(skill_root / "scripts" / "inspect.py", "print('ok')\n")
+    _write(
+        skill_root / "references" / "nested" / "guide.md",
+        "Run `scripts/inspect.py`.\n",
+    )
+
+    result = _check(validate_skill(asset, POLICY), "skill-references")
+
+    assert result.status is Status.PASS
+
+
+def test_managed_skill_resolves_recognized_sibling_skill_reference(tmp_path):
+    collection = tmp_path / "provider" / "skills"
+    asset = _skill(
+        tmp_path,
+        "name: fixture-skill\n"
+        "description: Use when validating provider references.\n",
+        prefix=collection,
+        owner="plugin-managed",
+        required_profile="provider-extension",
+        body="Read [shared guidance](../sibling/references/shared.md).\n",
+    )
+    _write(
+        collection / "sibling" / "SKILL.md",
+        "---\nname: sibling\ndescription: Use when sharing guidance.\n---\n",
+    )
+    _write(collection / "sibling" / "references" / "shared.md", "# Shared\n")
+
+    result = _check(validate_skill(asset, POLICY), "skill-references")
+
+    assert result.status is Status.PASS
+
+
+def test_managed_nested_markdown_resolves_recognized_sibling_component(tmp_path):
+    collection = tmp_path / "provider" / "skills"
+    asset = _skill(
+        tmp_path,
+        "name: fixture-skill\n"
+        "description: Use when validating provider references.\n",
+        prefix=collection,
+        owner="plugin-managed",
+        required_profile="provider-extension",
+    )
+    skill_root = Path(asset.path)
+    _write(
+        skill_root / "references" / "nested" / "guide.md",
+        "Read [shared guidance](../../sibling/references/shared.md).\n",
+    )
+    _write(
+        collection / "sibling" / "SKILL.md",
+        "---\nname: sibling\ndescription: Use when sharing guidance.\n---\n",
+    )
+    _write(collection / "sibling" / "references" / "shared.md", "# Shared\n")
+
+    result = _check(validate_skill(asset, POLICY), "skill-references")
+
+    assert result.status is Status.PASS
+
+
+@pytest.mark.parametrize("owner", ["plugin-managed", "system-managed"])
+def test_unresolved_managed_reference_is_advisory(owner, tmp_path):
+    asset = _skill(
+        tmp_path,
+        "name: fixture-skill\n"
+        "description: Use when validating managed references.\n",
+        owner=owner,
+        required_profile=(
+            "provider-extension" if owner == "plugin-managed" else "openai-codex"
+        ),
+        body="Read [missing](references/missing.md).\n",
+    )
+
+    result = _check(validate_skill(asset, POLICY), "skill-references")
+
+    assert result.status is Status.FAIL
+    assert result.required is False
+    assert result.severity is Severity.WARNING
+
+
+def test_managed_sibling_reference_cannot_escape_recognized_collection(tmp_path):
+    collection = tmp_path / "provider" / "skills"
+    outside = _write(tmp_path / "provider" / "secret.md", "do not read\n")
+    asset = _skill(
+        tmp_path,
+        "name: fixture-skill\n"
+        "description: Use when validating provider references.\n",
+        prefix=collection,
+        owner="plugin-managed",
+        required_profile="provider-extension",
+        body="Read [secret](../../secret.md).\n",
+    )
+
+    result = _check(validate_skill(asset, POLICY), "skill-references")
+
+    assert outside.exists()
+    assert result.status is Status.FAIL
+    assert "escapes" in result.message
 
 
 def test_skill_invalid_python_helper_syntax_is_a_failure_row(tmp_path):
@@ -620,7 +791,7 @@ def test_namespace_init_is_always_a_pep420_failure(tmp_path):
     assert result.status is Status.FAIL
 
 
-def test_python_310_satisfies_an_older_declared_floor(tmp_path):
+def test_python_310_rejects_an_older_declared_floor(tmp_path):
     asset, _ = _harness(
         tmp_path,
         VALID_CLI,
@@ -634,8 +805,48 @@ def test_python_310_satisfies_an_older_declared_floor(tmp_path):
         if result.check_id == "python-floor"
     )
 
+    assert result.status is Status.FAIL
+    assert "minimum" in result.message.lower()
+
+
+@pytest.mark.parametrize(
+    "python_requires",
+    [">=3.10", ">=3.10,<4", "~=3.10", ">=3.10.0,!=3.11.*"],
+)
+def test_python_floor_accepts_effective_310_minimum(tmp_path, python_requires):
+    asset, _ = _harness(
+        tmp_path,
+        VALID_CLI,
+        readme=VALID_README,
+        python_requires=python_requires,
+    )
+
+    result = _check(
+        validate_harness(asset, infer_harness_capabilities(asset)),
+        "python-floor",
+    )
+
     assert result.status is Status.PASS
-    assert "Python 3.10 satisfies" in result.message
+
+
+@pytest.mark.parametrize(
+    "python_requires",
+    [">=3.8", ">3.9", ">=3.10rc1", ">=3.11"],
+)
+def test_python_floor_rejects_non_310_effective_minimum(tmp_path, python_requires):
+    asset, _ = _harness(
+        tmp_path,
+        VALID_CLI,
+        readme=VALID_README,
+        python_requires=python_requires,
+    )
+
+    result = _check(
+        validate_harness(asset, infer_harness_capabilities(asset)),
+        "python-floor",
+    )
+
+    assert result.status is Status.FAIL
 
 
 def test_python_310_must_satisfy_declared_specifier(tmp_path):
@@ -696,6 +907,7 @@ def test_repository_namespace_is_pep420(namespace_path):
 @pytest.mark.parametrize(
     "setup_path",
     [
+        "3MF/agent-harness/setup.py",
         "intelwatch/agent-harness/setup.py",
         "mubu/agent-harness/setup.py",
     ],
@@ -710,6 +922,57 @@ def test_repository_python_floor_is_at_least_310(setup_path):
     )
 
     assert result.status is Status.PASS, result.message
+
+
+def test_audacity_utf8_bom_source_passes_syntax_and_security_checks():
+    harness_root = REPOSITORY_ROOT / "audacity" / "agent-harness"
+    asset = _repository_harness(harness_root)
+
+    results = validate_harness(asset, infer_harness_capabilities(asset))
+    by_id = {result.check_id: result for result in results}
+
+    assert by_id["harness-python-syntax"].status is Status.PASS
+    security = [
+        result
+        for result in results
+        if result.check_id.startswith("security-")
+    ]
+    assert security
+    assert {result.status for result in security} == {Status.PASS}
+
+
+def test_python_source_reader_honors_pep263_encoding_cookie(tmp_path):
+    asset, package = _harness(tmp_path, VALID_CLI, readme=VALID_README)
+    encoded = package / "encoded.py"
+    encoded.write_bytes(
+        b"# -*- coding: cp1252 -*-\nLABEL = 'caf\xe9'\n"
+    )
+
+    result = _check(
+        validate_harness(asset, infer_harness_capabilities(asset)),
+        "harness-python-syntax",
+    )
+
+    assert result.status is Status.PASS
+
+
+def test_invalid_python_encoding_is_a_deterministic_failure(tmp_path):
+    asset, package = _harness(tmp_path, VALID_CLI, readme=VALID_README)
+    invalid = package / "invalid.py"
+    invalid.write_bytes(b"# coding: no-such-codec\nVALUE = 1\n")
+
+    results = validate_harness(asset, infer_harness_capabilities(asset))
+    syntax = _check(results, "harness-python-syntax")
+    security = [
+        result
+        for result in results
+        if result.check_id.startswith("security-")
+    ]
+
+    assert syntax.status is Status.FAIL
+    assert "invalid.py" in syntax.message
+    assert security
+    assert {result.status for result in security} == {Status.BLOCKED}
 
 
 def test_json_and_default_repl_are_portable_cli_requirements(tmp_path):
