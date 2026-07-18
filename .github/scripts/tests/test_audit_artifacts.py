@@ -1,0 +1,211 @@
+import copy
+import json
+
+import pytest
+
+from auditlib.artifacts import AuditArtifactError, parse_audit_report
+from auditlib.models import (
+    Asset,
+    AuditReport,
+    CheckResult,
+    OutcomeCategory,
+    Severity,
+    Status,
+)
+from auditlib.reporting import render_json
+
+
+def _payload() -> dict[str, object]:
+    report = AuditReport(
+        [Asset("harness:alpha", "harness", "/repo/alpha", "repository")],
+        [
+            CheckResult(
+                "harness:alpha",
+                "python-floor",
+                "cli-anything-harness",
+                Status.PASS,
+                Severity.INFO,
+                True,
+                "ok",
+                tier=1,
+                owner="repository",
+            )
+        ],
+    )
+    return json.loads(render_json(report))
+
+
+def _reserved_global_check(*, success: bool = False) -> CheckResult:
+    return CheckResult(
+        "audit:installed-tier",
+        "installed-build-backend-preflight",
+        "installed",
+        Status.PASS if success else Status.BLOCKED,
+        Severity.INFO if success else Severity.WARNING,
+        True,
+        "build-backend wheelhouse validated"
+        if success
+        else "shared build-backend preflight blocked",
+        execution_context="unisolated/user-trusted",
+        tier=2,
+        outcome=(
+            OutcomeCategory.SUCCESS
+            if success
+            else OutcomeCategory.MISSING_BUILD_BACKEND
+        ),
+        owner="audit",
+        duration_seconds=0.0,
+        evidence_method="wheelhouse-preflight",
+        evidence_summary="wheelhouse validated" if success else "wheelhouse missing",
+        remediation_hint=(
+            "No remediation required."
+            if success
+            else "Provide the exact wheelhouse and rerun."
+        ),
+    )
+
+
+def test_parse_audit_report_round_trips_the_strict_schema():
+    payload = _payload()
+
+    parsed = parse_audit_report(payload, source="fixture.json")
+
+    assert parsed.to_dict() == payload
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    [
+        (lambda payload: payload.update(extra=True), "unexpected field"),
+        (lambda payload: payload["assets"][0].pop("owner"), "asset fields"),
+        (
+            lambda payload: payload["assets"].append(
+                copy.deepcopy(payload["assets"][0])
+            ),
+            "duplicate asset_id",
+        ),
+        (
+            lambda payload: payload["assets"][0].update(editable=False),
+            "editable",
+        ),
+        (
+            lambda payload: payload["checks"][0].update(asset_id="harness:orphan"),
+            "unknown asset_id",
+        ),
+        (
+            lambda payload: payload["checks"][0].update(owner="personal"),
+            "owner mismatch",
+        ),
+        (
+            lambda payload: payload["checks"][0].pop("evidence_summary"),
+            "check fields",
+        ),
+        (lambda payload: payload["checks"][0].update(tier=None), "tier"),
+        (lambda payload: payload.update(exit_code=1), "exit_code"),
+    ],
+)
+def test_parse_audit_report_rejects_malformed_or_orphan_rows(mutation, message):
+    payload = _payload()
+    mutation(payload)
+
+    with pytest.raises(AuditArtifactError, match=message):
+        parse_audit_report(payload, source="fixture.json")
+
+
+def test_parse_allows_the_exact_reserved_installed_tier_global_check():
+    payload = _payload()
+    payload["checks"].append(_reserved_global_check().to_dict())
+
+    parsed = parse_audit_report(payload, source="fixture.json")
+
+    global_rows = [
+        check for check in parsed.checks if check.asset_id == "audit:installed-tier"
+    ]
+    assert len(global_rows) == 1
+    assert global_rows[0].owner == "audit"
+    assert global_rows[0].status is Status.BLOCKED
+
+
+def test_parse_allows_the_reserved_installed_tier_success_row():
+    payload = _payload()
+    payload["checks"].append(_reserved_global_check(success=True).to_dict())
+
+    parsed = parse_audit_report(payload, source="fixture.json")
+
+    global_row = next(
+        check for check in parsed.checks if check.asset_id == "audit:installed-tier"
+    )
+    assert global_row.status is Status.PASS
+    assert global_row.outcome is OutcomeCategory.SUCCESS
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("asset_id", "audit:other"),
+        ("owner", "repository"),
+        ("check_id", "different-preflight"),
+        ("profile", "offline"),
+        ("tier", 3),
+        ("status", "PASS"),
+        ("severity", "ERROR"),
+        ("required", False),
+        ("outcome", "success"),
+    ],
+)
+def test_parse_rejects_any_non_exact_audit_global_tuple(field, value):
+    payload = _payload()
+    row = _reserved_global_check().to_dict()
+    row[field] = value
+    payload["checks"].append(row)
+
+    with pytest.raises(AuditArtifactError, match="reserved audit global"):
+        parse_audit_report(payload, source="fixture.json")
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("evidence_method", None),
+        ("evidence_summary", ""),
+        ("remediation_hint", None),
+    ],
+)
+def test_parse_requires_nonempty_structured_evidence_fields(field, value):
+    payload = _payload()
+    payload["checks"][0][field] = value
+
+    with pytest.raises(AuditArtifactError, match=field):
+        parse_audit_report(payload, source="fixture.json")
+
+
+def test_parse_requires_an_outcome_for_operational_rows():
+    payload = _payload()
+    payload["checks"][0]["tier"] = 2
+
+    with pytest.raises(AuditArtifactError, match="operational.*outcome"):
+        parse_audit_report(payload, source="fixture.json")
+
+
+def test_parse_rejects_blocked_success_semantics():
+    payload = _payload()
+    row = payload["checks"][0]
+    row.update(
+        tier=2,
+        status="BLOCKED",
+        severity="WARNING",
+        outcome="success",
+    )
+
+    with pytest.raises(AuditArtifactError, match="BLOCKED.*success"):
+        parse_audit_report(payload, source="fixture.json")
+
+
+def test_parse_rejects_audit_namespace_inventory_assets():
+    payload = _payload()
+    payload["assets"][0]["asset_id"] = "audit:installed-tier"
+    payload["assets"][0]["logical_id"] = "audit:installed-tier"
+    payload["checks"][0]["asset_id"] = "audit:installed-tier"
+
+    with pytest.raises(AuditArtifactError, match="reserved audit namespace"):
+        parse_audit_report(payload, source="fixture.json")

@@ -1742,6 +1742,47 @@ python3 .github/scripts/audit_baseline.py generate \
   --output .github/scripts/audit-static-baseline.json
 ```
 
+### Aggregating tiered audit reports
+
+Use one complete static report as the canonical Tier 0/1 source, then repeat
+`--operational-report` for selected offline, installed, or backend runs. Every
+operational report must contain the same complete inventory and the same static
+rows. Equivalent operational rows are deduplicated even when measured duration
+differs; inventory drift, static drift, orphan checks, and conflicting result
+or evidence rows are rejected.
+
+```bash
+python3 .github/scripts/aggregate_audit_reports.py \
+  --static-report /tmp/audit-static.json \
+  --operational-report /tmp/audit-offline-alpha.json \
+  --operational-report /tmp/audit-installed-alpha.json \
+  --operational-report /tmp/audit-backend-beta.json \
+  --json-out /tmp/audit-final.json \
+  --markdown-out /tmp/audit-final.md
+```
+
+The aggregate command returns the report's normal `0` or `1` audit exit code.
+Malformed or incompatible artifacts and output-write errors return `2`. JSON
+and Markdown destinations may not alias each other, and both contents are
+staged before replacement. Input order does not affect either output.
+
+Generate deterministic Phase 2 remediation inputs from the final aggregate:
+
+```bash
+python3 .github/scripts/generate_audit_remediation.py \
+  --report /tmp/audit-final.json \
+  --manifest-out /tmp/audit-remediation-manifest.json \
+  --markdown-out /tmp/audit-remediation-plans.md
+```
+
+The manifest includes every required `FAIL` and every `BLOCKED` row, with
+content-derived record and cluster IDs, implicated paths, structured external
+dependency evidence, and a runnable proof command or an explicitly non-runnable
+isolated command template. Repository and personal assets are editable; managed
+assets remain advisory. The reserved installed-tier build backend blocker is
+grouped separately as non-editable audit infrastructure. Successful generation
+returns `0`; malformed input or an output-write error returns `2`.
+
 Backend availability is a separate Tier 3 mode and always requires both an
 explicit harness selection and user-trusted unisolated execution:
 
