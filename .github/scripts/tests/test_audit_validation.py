@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pytest
@@ -305,6 +306,148 @@ def test_harness_tier1_root_symlink_is_never_followed(tmp_path, monkeypatch):
     assert second == first
     assert attempts == []
     assert "symbolic link(s): ." in first[0].message
+
+
+def test_skill_tier1_root_swap_after_scan_uses_only_pinned_snapshot(
+    tmp_path, monkeypatch
+):
+    asset = _skill(
+        tmp_path,
+        "name: fixture-skill\n"
+        "description: Use when testing snapshot race safety.\n",
+        owner="personal",
+        required_profile="openai-codex",
+    )
+    safe_root = Path(asset.path)
+    _write(safe_root / "scripts" / "safe.sh", "#!/bin/sh\nexit 0\n")
+    outside = tmp_path / "outside-skill"
+    _write(
+        outside / "SKILL.md",
+        "---\nname: outside\ndescription: external payload\n---\n",
+    )
+    _write(outside / "scripts" / "payload.sh", "#!/bin/sh\necho payload\n")
+    parked = tmp_path / "parked-safe-skill"
+
+    injected = False
+
+    def inject_after_root_fd(_asset):
+        nonlocal injected
+        if not injected:
+            safe_root.rename(parked)
+            safe_root.symlink_to(outside, target_is_directory=True)
+            injected = True
+        return ()
+
+    helper_commands: list[tuple[str, ...]] = []
+
+    def record_subprocess(command, **_kwargs):
+        helper_commands.append(tuple(str(part) for part in command))
+        return validation.subprocess.CompletedProcess(command, 0, "", "")
+
+    quick_paths: list[Path] = []
+
+    def quick_validator(path):
+        quick_paths.append(Path(path))
+        return []
+
+    external_reads: list[Path] = []
+    real_read_text = Path.read_text
+
+    def track_read_text(path, *args, **kwargs):
+        resolved = Path(path).resolve(strict=False)
+        if resolved == outside or resolved.is_relative_to(outside):
+            external_reads.append(Path(path))
+        return real_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(validation, "_current_symlink_paths", inject_after_root_fd)
+    monkeypatch.setattr(validation.subprocess, "run", record_subprocess)
+    monkeypatch.setattr(
+        validation, "_load_openai_quick_validator", lambda: quick_validator
+    )
+    monkeypatch.setattr(Path, "read_text", track_read_text)
+
+    results = validate_skill(asset, POLICY)
+
+    assert injected is True
+    assert external_reads == []
+    assert helper_commands
+    assert all("payload.sh" not in command for command in helper_commands)
+    assert all(str(safe_root) not in part for command in helper_commands for part in command)
+    assert any(
+        "audit-tier1-" in part for command in helper_commands for part in command
+    )
+    assert quick_paths and all(path != safe_root for path in quick_paths)
+    assert all("audit-tier1-" in path.as_posix() for path in quick_paths)
+    assert all(
+        path.resolve(strict=False) != outside
+        and not path.resolve(strict=False).is_relative_to(outside)
+        for path in quick_paths
+    )
+    assert all("audit-tier1-" not in str(result.to_dict()) for result in results)
+
+
+def test_harness_tier1_root_swap_after_scan_matches_safe_snapshot(
+    tmp_path, monkeypatch
+):
+    asset, _ = _harness(tmp_path, VALID_CLI, readme=VALID_README)
+    capabilities = infer_harness_capabilities(asset)
+    baseline = validate_harness(asset, capabilities)
+    safe_root = Path(asset.path)
+    parked = tmp_path / "parked-safe-harness"
+    outside_asset, _ = _harness(
+        tmp_path / "external",
+        "raise RuntimeError('external payload')\n",
+        readme="external payload\n",
+        python_requires=">=9",
+    )
+    outside = Path(outside_asset.path)
+
+    injected = False
+
+    def inject_after_root_fd(_asset):
+        nonlocal injected
+        if not injected:
+            safe_root.rename(parked)
+            safe_root.symlink_to(outside, target_is_directory=True)
+            injected = True
+        return ()
+
+    outside_opens: list[Path] = []
+    real_os_open = validation.os.open
+
+    def track_os_open(path, *args, **kwargs):
+        if isinstance(path, (str, bytes)) and Path(path).is_absolute():
+            resolved = Path(path).resolve(strict=False)
+            if resolved == outside or resolved.is_relative_to(outside):
+                outside_opens.append(Path(path))
+        return real_os_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(validation, "_current_symlink_paths", inject_after_root_fd)
+    monkeypatch.setattr(validation.os, "open", track_os_open)
+
+    results = validate_harness(asset, capabilities)
+
+    assert injected is True
+    assert outside_opens == []
+    assert results == baseline
+    assert all("audit-tier1-" not in str(result.to_dict()) for result in results)
+
+
+def test_skill_tier1_non_regular_entry_blocks_fixed_matrix(tmp_path):
+    asset = _skill(
+        tmp_path,
+        "name: fixture-skill\n"
+        "description: Use when testing non-regular entries.\n",
+    )
+    expected_check_ids = [
+        result.check_id for result in validate_skill(asset, POLICY)
+    ]
+    os.mkfifo(Path(asset.path) / "unsafe-pipe")
+
+    results = validate_skill(asset, POLICY)
+
+    _assert_fail_closed_matrix(results, expected_check_ids)
+    assert "unsafe-pipe" in results[0].message
 
 
 def _repository_harness(harness_root: Path) -> HarnessAsset:
@@ -1011,6 +1154,9 @@ def test_python_310_rejects_an_older_declared_floor(tmp_path):
         ">=3.10",
         ">=3.10.0",
         ">=3.10,<4",
+        ">=3.10rc1,>=3.10",
+        ">=3.10rc1,==3.10",
+        ">=3.10.dev0,>=3.10",
         "~=3.10",
         "==3.10.*",
         "===3.10",

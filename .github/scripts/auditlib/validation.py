@@ -13,9 +13,12 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
 from collections.abc import Iterable, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import unquote, urlsplit
 
 import yaml
@@ -28,7 +31,6 @@ from .discovery import (
     _harness_setup_metadata,
     _read_regular_bytes_no_follow,
     _regular_files_no_follow,
-    _symlink_paths_no_follow,
     read_python_source_no_follow,
 )
 from .models import Asset, CheckResult, Severity, Status
@@ -90,6 +92,15 @@ HARNESS_TIER1_CHECK_MATRIX = (
     "security-bare-exception",
     "security-hardcoded-secret",
     "security-unsafe-tempfile",
+)
+_SNAPSHOT_DIRECTORY_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_CLOEXEC", 0)
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+)
+_SNAPSHOT_FILE_FLAGS = (
+    os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
 )
 EDITOR_EXPORT_TERMS = frozenset(
     "artifact audio canvas document frame image media mesh model preview scene "
@@ -250,11 +261,10 @@ def validate_inventory(
 
 
 def _current_symlink_paths(asset: SkillAsset | HarnessAsset) -> tuple[str, ...]:
-    """Merge discovery evidence with a fresh metadata-only no-follow scan."""
+    """Return inventory evidence; the pinned snapshot performs the fresh scan."""
     evidence = set(asset.symlink_paths)
     if asset.is_symlink or asset.broken_symlink:
         evidence.add(".")
-    evidence.update(_symlink_paths_no_follow(Path(asset.path)))
     return tuple(sorted(evidence))
 
 
@@ -266,11 +276,14 @@ def _bounded_symlink_evidence(paths: tuple[str, ...]) -> str:
 
 
 def _blocked_skill_tier1_results(
-    asset: SkillAsset, symlink_paths: tuple[str, ...]
+    asset: SkillAsset,
+    symlink_paths: tuple[str, ...] = (),
+    *,
+    reason: str | None = None,
 ) -> list[CheckResult]:
-    message = (
+    message = reason or (
         "Tier 1 blocked: asset contains symbolic link(s): "
-        + _bounded_symlink_evidence(symlink_paths)
+        f"{_bounded_symlink_evidence(symlink_paths)}"
     )
     return [
         _result(
@@ -287,11 +300,14 @@ def _blocked_skill_tier1_results(
 
 
 def _blocked_harness_tier1_results(
-    asset: HarnessAsset, symlink_paths: tuple[str, ...]
+    asset: HarnessAsset,
+    symlink_paths: tuple[str, ...] = (),
+    *,
+    reason: str | None = None,
 ) -> list[CheckResult]:
-    message = (
+    message = reason or (
         "Tier 1 blocked: asset contains symbolic link(s): "
-        + _bounded_symlink_evidence(symlink_paths)
+        f"{_bounded_symlink_evidence(symlink_paths)}"
     )
     return [
         _harness_result(
@@ -306,17 +322,601 @@ def _blocked_harness_tier1_results(
     ]
 
 
+class _UnsafeSnapshotError(Exception):
+    def __init__(
+        self, evidence: str, *, symlink_paths: tuple[str, ...] = ()
+    ) -> None:
+        super().__init__(evidence)
+        self.evidence = evidence
+        self.symlink_paths = symlink_paths
+
+
+@dataclass(frozen=True)
+class _SnapshotOutcome:
+    asset: SkillAsset | HarnessAsset | None
+    mappings: tuple[tuple[str, str], ...] = ()
+    temporary_root: str = ""
+    failure: _UnsafeSnapshotError | None = None
+
+
+def _snapshot_signature(entry: os.stat_result) -> tuple[int, ...]:
+    return (
+        entry.st_dev,
+        entry.st_ino,
+        entry.st_mode,
+        entry.st_size,
+        entry.st_mtime_ns,
+        entry.st_ctime_ns,
+    )
+
+
+def _snapshot_identity(entry: os.stat_result) -> tuple[int, ...]:
+    return (entry.st_dev, entry.st_ino, stat.S_IFMT(entry.st_mode))
+
+
+def _open_directory_no_follow(
+    path: Path, label: str, *, missing_ok: bool = False
+) -> int | None:
+    """Open every absolute path component through a pinned parent dir-fd."""
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+        raise _UnsafeSnapshotError(f"{label}: no-follow directory opens unavailable")
+    absolute = Path(os.path.abspath(os.fspath(path)))
+    current_fd = os.open(os.sep, _SNAPSHOT_DIRECTORY_FLAGS)
+    try:
+        for component in absolute.parts[1:]:
+            try:
+                before = os.stat(
+                    component, dir_fd=current_fd, follow_symlinks=False
+                )
+            except FileNotFoundError:
+                if missing_ok:
+                    os.close(current_fd)
+                    return None
+                raise _UnsafeSnapshotError(f"{label}: path is missing") from None
+            except OSError:
+                raise _UnsafeSnapshotError(
+                    f"{label}: path component is unsafe"
+                ) from None
+            if stat.S_ISLNK(before.st_mode):
+                raise _UnsafeSnapshotError(
+                    f"{label}: path component is a symbolic link",
+                    symlink_paths=((".",) if label == "asset root" else ()),
+                )
+            if not stat.S_ISDIR(before.st_mode):
+                raise _UnsafeSnapshotError(
+                    f"{label}: path component is not a regular directory"
+                )
+            try:
+                next_fd = os.open(
+                    component, _SNAPSHOT_DIRECTORY_FLAGS, dir_fd=current_fd
+                )
+            except OSError:
+                raise _UnsafeSnapshotError(
+                    f"{label}: directory changed during open"
+                ) from None
+            opened = os.fstat(next_fd)
+            try:
+                after = os.stat(
+                    component, dir_fd=current_fd, follow_symlinks=False
+                )
+            except OSError:
+                os.close(next_fd)
+                raise _UnsafeSnapshotError(
+                    f"{label}: directory changed during open"
+                ) from None
+            if (
+                _snapshot_identity(before) != _snapshot_identity(opened)
+                or _snapshot_identity(before) != _snapshot_identity(after)
+            ):
+                os.close(next_fd)
+                raise _UnsafeSnapshotError(
+                    f"{label}: directory changed during open"
+                )
+            os.close(current_fd)
+            current_fd = next_fd
+        return current_fd
+    except Exception:
+        try:
+            os.close(current_fd)
+        except OSError:
+            pass
+        raise
+
+
+def _copy_regular_file_from_fd(
+    source_directory_fd: int,
+    name: str,
+    destination: Path,
+    before: os.stat_result,
+    label: str,
+) -> None:
+    try:
+        source_fd = os.open(
+            name, _SNAPSHOT_FILE_FLAGS, dir_fd=source_directory_fd
+        )
+    except OSError:
+        raise _UnsafeSnapshotError(f"{label}: file changed during open") from None
+    try:
+        opened = os.fstat(source_fd)
+        if _snapshot_signature(before) != _snapshot_signature(opened):
+            raise _UnsafeSnapshotError(f"{label}: file changed during open")
+        destination_fd = os.open(
+            destination,
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            while True:
+                chunk = os.read(source_fd, 1024 * 1024)
+                if not chunk:
+                    break
+                offset = 0
+                while offset < len(chunk):
+                    offset += os.write(destination_fd, chunk[offset:])
+            os.fchmod(destination_fd, stat.S_IMODE(before.st_mode) & 0o777)
+        finally:
+            os.close(destination_fd)
+        if _snapshot_signature(before) != _snapshot_signature(os.fstat(source_fd)):
+            raise _UnsafeSnapshotError(f"{label}: file changed during copy")
+        try:
+            parent_after = os.stat(
+                name, dir_fd=source_directory_fd, follow_symlinks=False
+            )
+        except OSError:
+            raise _UnsafeSnapshotError(f"{label}: file changed during copy") from None
+        if _snapshot_signature(before) != _snapshot_signature(parent_after):
+            raise _UnsafeSnapshotError(f"{label}: file changed during copy")
+    finally:
+        os.close(source_fd)
+
+
+def _copy_directory_from_fd(
+    source_fd: int, destination: Path, relative: Path = Path(".")
+) -> None:
+    directory_before = os.fstat(source_fd)
+    try:
+        initial_names = tuple(sorted(os.listdir(source_fd)))
+    except OSError:
+        raise _UnsafeSnapshotError(
+            f"{relative.as_posix()}: directory cannot be listed"
+        ) from None
+    for name in initial_names:
+        child_relative = relative / name
+        label = child_relative.as_posix()
+        try:
+            before = os.stat(name, dir_fd=source_fd, follow_symlinks=False)
+        except OSError:
+            raise _UnsafeSnapshotError(f"{label}: entry changed during scan") from None
+        if stat.S_ISLNK(before.st_mode):
+            raise _UnsafeSnapshotError(
+                f"{label}: symbolic link is not a safe Tier 1 input",
+                symlink_paths=(label,),
+            )
+        if stat.S_ISDIR(before.st_mode):
+            try:
+                child_fd = os.open(
+                    name, _SNAPSHOT_DIRECTORY_FLAGS, dir_fd=source_fd
+                )
+            except OSError:
+                raise _UnsafeSnapshotError(
+                    f"{label}: directory changed during open"
+                ) from None
+            try:
+                if _snapshot_identity(before) != _snapshot_identity(os.fstat(child_fd)):
+                    raise _UnsafeSnapshotError(
+                        f"{label}: directory changed during open"
+                    )
+                child_destination = destination / name
+                os.mkdir(child_destination, 0o700)
+                _copy_directory_from_fd(
+                    child_fd, child_destination, child_relative
+                )
+            finally:
+                os.close(child_fd)
+            try:
+                parent_after = os.stat(
+                    name, dir_fd=source_fd, follow_symlinks=False
+                )
+            except OSError:
+                raise _UnsafeSnapshotError(
+                    f"{label}: directory changed during copy"
+                ) from None
+            if _snapshot_identity(before) != _snapshot_identity(parent_after):
+                raise _UnsafeSnapshotError(
+                    f"{label}: directory changed during copy"
+                )
+        elif stat.S_ISREG(before.st_mode):
+            _copy_regular_file_from_fd(
+                source_fd, name, destination / name, before, label
+            )
+        else:
+            raise _UnsafeSnapshotError(
+                f"{label}: non-regular filesystem entry is not allowed"
+            )
+    try:
+        final_names = tuple(sorted(os.listdir(source_fd)))
+        directory_after = os.fstat(source_fd)
+    except OSError:
+        raise _UnsafeSnapshotError(
+            f"{relative.as_posix()}: directory changed during copy"
+        ) from None
+    if (
+        initial_names != final_names
+        or _snapshot_signature(directory_before)
+        != _snapshot_signature(directory_after)
+    ):
+        raise _UnsafeSnapshotError(
+            f"{relative.as_posix()}: directory changed during copy"
+        )
+
+
+def _scan_symlinks_from_fd(
+    source_fd: int, relative: Path = Path(".")
+) -> tuple[str, ...]:
+    """Collect fresh link evidence from the already pinned asset tree."""
+    directory_before = os.fstat(source_fd)
+    try:
+        initial_names = tuple(sorted(os.listdir(source_fd)))
+    except OSError:
+        raise _UnsafeSnapshotError(
+            f"{relative.as_posix()}: directory cannot be scanned"
+        ) from None
+    symlinks: list[str] = []
+    for name in initial_names:
+        child_relative = relative / name
+        label = child_relative.as_posix()
+        try:
+            before = os.stat(name, dir_fd=source_fd, follow_symlinks=False)
+        except OSError:
+            raise _UnsafeSnapshotError(f"{label}: entry changed during scan") from None
+        if stat.S_ISLNK(before.st_mode):
+            symlinks.append(label)
+            continue
+        if not stat.S_ISDIR(before.st_mode):
+            continue
+        try:
+            child_fd = os.open(
+                name, _SNAPSHOT_DIRECTORY_FLAGS, dir_fd=source_fd
+            )
+        except OSError:
+            raise _UnsafeSnapshotError(
+                f"{label}: directory changed during scan"
+            ) from None
+        try:
+            if _snapshot_identity(before) != _snapshot_identity(os.fstat(child_fd)):
+                raise _UnsafeSnapshotError(
+                    f"{label}: directory changed during scan"
+                )
+            symlinks.extend(_scan_symlinks_from_fd(child_fd, child_relative))
+        finally:
+            os.close(child_fd)
+        try:
+            parent_after = os.stat(
+                name, dir_fd=source_fd, follow_symlinks=False
+            )
+        except OSError:
+            raise _UnsafeSnapshotError(
+                f"{label}: directory changed during scan"
+            ) from None
+        if _snapshot_identity(before) != _snapshot_identity(parent_after):
+            raise _UnsafeSnapshotError(
+                f"{label}: directory changed during scan"
+            )
+    try:
+        final_names = tuple(sorted(os.listdir(source_fd)))
+        directory_after = os.fstat(source_fd)
+    except OSError:
+        raise _UnsafeSnapshotError(
+            f"{relative.as_posix()}: directory changed during scan"
+        ) from None
+    if (
+        initial_names != final_names
+        or _snapshot_signature(directory_before)
+        != _snapshot_signature(directory_after)
+    ):
+        raise _UnsafeSnapshotError(
+            f"{relative.as_posix()}: directory changed during scan"
+        )
+    return tuple(sorted(symlinks))
+
+
+def _copy_asset_root_to_snapshot(
+    asset: SkillAsset | HarnessAsset, destination: Path
+) -> None:
+    root_fd = _open_directory_no_follow(Path(asset.path), "asset root")
+    if root_fd is None:
+        raise _UnsafeSnapshotError("asset root: path is missing")
+    try:
+        symlink_paths = tuple(
+            sorted(
+                set(_current_symlink_paths(asset))
+                | set(_scan_symlinks_from_fd(root_fd))
+            )
+        )
+        if symlink_paths:
+            raise _UnsafeSnapshotError(
+                "asset contains symbolic links", symlink_paths=symlink_paths
+            )
+        os.mkdir(destination, 0o700)
+        _copy_directory_from_fd(root_fd, destination)
+    finally:
+        os.close(root_fd)
+
+
+def _copy_optional_directory_to_snapshot(
+    source: Path, destination: Path, label: str
+) -> bool:
+    source_fd = _open_directory_no_follow(source, label, missing_ok=True)
+    if source_fd is None:
+        return False
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        os.mkdir(destination, 0o700)
+        _copy_directory_from_fd(source_fd, destination)
+    finally:
+        os.close(source_fd)
+    return True
+
+
+def _snapshot_relative_path(root: Path, value: str) -> Path | None:
+    candidate = Path(os.path.abspath(value))
+    lexical_root = Path(os.path.abspath(os.fspath(root)))
+    try:
+        return candidate.relative_to(lexical_root)
+    except ValueError:
+        return None
+
+
+def _managed_snapshot_sibling_names(snapshot_root: Path) -> tuple[str, ...]:
+    names: set[str] = set()
+    for markdown in _regular_files_no_follow(snapshot_root):
+        if markdown.suffix != ".md":
+            continue
+        for target, _is_code in _markdown_reference_targets(_read_text(markdown)):
+            parts = Path(target).parts
+            if ".." not in parts:
+                continue
+            last_parent = max(
+                index for index, component in enumerate(parts) if component == ".."
+            )
+            for component in parts[last_parent + 1 :]:
+                if component not in {"", ".", "..", snapshot_root.name}:
+                    names.add(component)
+                    break
+    return tuple(sorted(names))
+
+
+@contextmanager
+def _skill_snapshot(asset: SkillAsset) -> Iterator[_SnapshotOutcome]:
+    with tempfile.TemporaryDirectory(prefix="audit-tier1-") as temporary:
+        temporary_root = Path(temporary).resolve(strict=True)
+        collection = temporary_root / "collection"
+        os.mkdir(collection, 0o700)
+        snapshot_root = collection / Path(asset.path).name
+        mappings: list[tuple[str, str]] = [
+            (str(snapshot_root), asset.path),
+            (str(temporary_root), "<asset-snapshot>"),
+        ]
+        try:
+            _copy_asset_root_to_snapshot(asset, snapshot_root)
+            if asset.owner in {"plugin-managed", "system-managed"}:
+                original_collection = Path(asset.path).parent
+                for sibling_name in _managed_snapshot_sibling_names(snapshot_root):
+                    sibling_source = original_collection / sibling_name
+                    sibling_destination = collection / sibling_name
+                    if _copy_optional_directory_to_snapshot(
+                        sibling_source,
+                        sibling_destination,
+                        f"managed sibling {sibling_name}",
+                    ):
+                        mappings.append(
+                            (str(sibling_destination), str(sibling_source))
+                        )
+            snapshot_asset = replace(
+                asset,
+                path=str(snapshot_root),
+                resolved_path=str(snapshot_root),
+                source_root=str(collection),
+                is_symlink=False,
+                broken_symlink=False,
+                symlink_paths=(),
+            )
+        except _UnsafeSnapshotError as error:
+            yield _SnapshotOutcome(
+                None,
+                temporary_root=str(temporary_root),
+                failure=error,
+            )
+            return
+        yield _SnapshotOutcome(
+            snapshot_asset,
+            tuple(mappings),
+            str(temporary_root),
+        )
+
+
+def _snapshot_external_file(
+    source_file: Path,
+    temporary_root: Path,
+    slot: str,
+    mappings: list[tuple[str, str]],
+) -> Path:
+    source_parent = source_file.parent
+    destination_parent = (
+        temporary_root / "dependencies" / slot / source_parent.name
+    )
+    _copy_optional_directory_to_snapshot(
+        source_parent, destination_parent, f"{slot} directory"
+    )
+    mappings.append((str(destination_parent), str(source_parent)))
+    return destination_parent / source_file.name
+
+
+@contextmanager
+def _harness_snapshot(
+    asset: HarnessAsset, *, include_dependencies: bool
+) -> Iterator[_SnapshotOutcome]:
+    with tempfile.TemporaryDirectory(prefix="audit-tier1-") as temporary:
+        temporary_root = Path(temporary).resolve(strict=True)
+        asset_container = temporary_root / "asset"
+        os.mkdir(asset_container, 0o700)
+        original_root = Path(asset.path)
+        snapshot_root = asset_container / original_root.name
+        mappings: list[tuple[str, str]] = [
+            (str(snapshot_root), asset.path),
+            (str(temporary_root), "<asset-snapshot>"),
+        ]
+        try:
+            _copy_asset_root_to_snapshot(asset, snapshot_root)
+            setup_relative = _snapshot_relative_path(
+                original_root, asset.setup_path
+            )
+            if setup_relative is None:
+                raise _UnsafeSnapshotError("setup.py escapes the harness root")
+            snapshot_setup = snapshot_root / setup_relative
+
+            snapshot_packaged: str | None = None
+            if asset.packaged_skill:
+                packaged_relative = _snapshot_relative_path(
+                    original_root, asset.packaged_skill
+                )
+                if packaged_relative is not None:
+                    snapshot_packaged = str(snapshot_root / packaged_relative)
+                elif include_dependencies:
+                    snapshot_packaged = str(
+                        _snapshot_external_file(
+                            Path(asset.packaged_skill),
+                            temporary_root,
+                            "packaged-skill",
+                            mappings,
+                        )
+                    )
+
+            snapshot_canonical: str | None = None
+            if include_dependencies:
+                canonical_source = (
+                    Path(asset.canonical_skill)
+                    if asset.canonical_skill
+                    else Path(asset.source_root or "")
+                    / "skills"
+                    / (
+                        f"cli-anything-{asset.package_name.replace('_', '-')}"
+                        if asset.package_name
+                        else "unresolved"
+                    )
+                    / "SKILL.md"
+                )
+                canonical_relative = _snapshot_relative_path(
+                    original_root, str(canonical_source)
+                )
+                if canonical_relative is not None:
+                    snapshot_canonical = str(snapshot_root / canonical_relative)
+                else:
+                    snapshot_canonical = str(
+                        _snapshot_external_file(
+                            canonical_source,
+                            temporary_root,
+                            "canonical-skill",
+                            mappings,
+                        )
+                    )
+
+            snapshot_tests = tuple(
+                str(snapshot_root / relative)
+                for value in asset.test_files
+                if (
+                    relative := _snapshot_relative_path(original_root, value)
+                )
+                is not None
+            )
+            snapshot_asset = replace(
+                asset,
+                path=str(snapshot_root),
+                setup_path=str(snapshot_setup),
+                resolved_root=str(snapshot_root),
+                resolved_path=str(snapshot_root),
+                source_root=str(temporary_root / "source-root"),
+                test_files=snapshot_tests,
+                canonical_skill=snapshot_canonical,
+                packaged_skill=snapshot_packaged,
+                is_symlink=False,
+                broken_symlink=False,
+                symlink_paths=(),
+            )
+        except _UnsafeSnapshotError as error:
+            yield _SnapshotOutcome(
+                None,
+                temporary_root=str(temporary_root),
+                failure=error,
+            )
+            return
+        yield _SnapshotOutcome(
+            snapshot_asset,
+            tuple(mappings),
+            str(temporary_root),
+        )
+
+
+def _remap_snapshot_results(
+    results: list[CheckResult], outcome: _SnapshotOutcome
+) -> list[CheckResult]:
+    mappings = sorted(outcome.mappings, key=lambda item: len(item[0]), reverse=True)
+
+    def remap(value: str | None) -> str | None:
+        if value is None:
+            return None
+        for snapshot_path, original_path in mappings:
+            value = value.replace(snapshot_path, original_path)
+        if outcome.temporary_root:
+            value = value.replace(outcome.temporary_root, "<asset-snapshot>")
+        return value
+
+    return [
+        replace(
+            result,
+            message=remap(result.message) or "",
+            command=tuple(remap(part) or "" for part in result.command),
+            execution_context=remap(result.execution_context),
+        )
+        for result in results
+    ]
+
+
+def _snapshot_failure_message(error: _UnsafeSnapshotError) -> str:
+    return f"Tier 1 blocked: unsafe asset snapshot: {error.evidence}"
+
+
 def validate_skill(
     asset: SkillAsset, policy: Mapping[str, Any]
 ) -> list[CheckResult]:
     """Validate one skill against portable and owning-runtime profiles."""
-    symlink_paths = _current_symlink_paths(asset)
-    if symlink_paths:
-        return _blocked_skill_tier1_results(asset, symlink_paths)
+    with _skill_snapshot(asset) as outcome:
+        if outcome.failure is not None:
+            if outcome.failure.symlink_paths:
+                return _blocked_skill_tier1_results(
+                    asset, outcome.failure.symlink_paths
+                )
+            return _blocked_skill_tier1_results(
+                asset, reason=_snapshot_failure_message(outcome.failure)
+            )
+        assert isinstance(outcome.asset, SkillAsset)
+        results = _validate_skill_snapshot(outcome.asset, asset, policy)
+        return _remap_snapshot_results(results, outcome)
+
+
+def _validate_skill_snapshot(
+    asset: SkillAsset,
+    identity_asset: SkillAsset,
+    policy: Mapping[str, Any],
+) -> list[CheckResult]:
     skill_file = Path(asset.path) / "SKILL.md"
     text, frontmatter, load_errors = _load_skill_frontmatter(skill_file)
-    expected_name = _expected_skill_name(asset)
-    provider_name, provider_fields = _provider_extension(asset, policy)
+    expected_name = _expected_skill_name(identity_asset)
+    provider_name, provider_fields = _provider_extension(identity_asset, policy)
     is_managed_provider = (
         asset.owner == "plugin-managed"
         and asset.required_profile == "provider-extension"
@@ -464,8 +1064,14 @@ def validate_skill(
 
 def infer_harness_capabilities(asset: HarnessAsset) -> frozenset[str]:
     """Infer declared harness capabilities from Click syntax and documentation."""
-    if _current_symlink_paths(asset):
-        return frozenset()
+    with _harness_snapshot(asset, include_dependencies=False) as outcome:
+        if outcome.failure is not None:
+            return frozenset()
+        assert isinstance(outcome.asset, HarnessAsset)
+        return _infer_harness_capabilities_snapshot(outcome.asset)
+
+
+def _infer_harness_capabilities_snapshot(asset: HarnessAsset) -> frozenset[str]:
     package_root = _harness_package_root(asset)
     if package_root is None:
         return frozenset()
@@ -541,9 +1147,23 @@ def validate_harness(
     asset: HarnessAsset, capabilities: Iterable[str] | Mapping[str, bool]
 ) -> list[CheckResult]:
     """Validate portable invariants and only the capabilities a harness declares."""
-    symlink_paths = _current_symlink_paths(asset)
-    if symlink_paths:
-        return _blocked_harness_tier1_results(asset, symlink_paths)
+    with _harness_snapshot(asset, include_dependencies=True) as outcome:
+        if outcome.failure is not None:
+            if outcome.failure.symlink_paths:
+                return _blocked_harness_tier1_results(
+                    asset, outcome.failure.symlink_paths
+                )
+            return _blocked_harness_tier1_results(
+                asset, reason=_snapshot_failure_message(outcome.failure)
+            )
+        assert isinstance(outcome.asset, HarnessAsset)
+        results = _validate_harness_snapshot(outcome.asset, capabilities)
+        return _remap_snapshot_results(results, outcome)
+
+
+def _validate_harness_snapshot(
+    asset: HarnessAsset, capabilities: Iterable[str] | Mapping[str, bool]
+) -> list[CheckResult]:
     declared = _normalise_capabilities(capabilities)
     harness_root = Path(asset.path)
     package_root = _harness_package_root(asset)
@@ -2983,6 +3603,7 @@ def _targets_python_310_prerelease_floor(
             boundary < target
             and boundary.release[:2] == target.release[:2]
             and (boundary.is_prerelease or boundary.is_devrelease)
+            and declared.contains(boundary, prereleases=True)
         ):
             return True
     return False
