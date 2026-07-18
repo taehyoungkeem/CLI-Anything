@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import csv
 import hashlib
-import importlib.util
 import io
 import os
 import re
@@ -20,6 +18,20 @@ from packaging.utils import canonicalize_name
 _LOCK_PATTERN = re.compile(
     r"^(?P<name>[A-Za-z0-9_.-]+)==(?P<version>[A-Za-z0-9_.+-]+) "
     r"--hash=sha256:(?P<sha256>[0-9a-f]{64})$"
+)
+_SETUPTOOLS_DIST_INFO_PATTERN = re.compile(
+    r"(?i)^setuptools-[a-z0-9][a-z0-9_.!+~-]*\.dist-info$"
+)
+_EASY_INSTALL_PATTERN = re.compile(
+    r"(?i)^easy[-_]install(?:\.py[co]?|\.pth)?$"
+)
+_FIXED_BUILD_BACKEND_TRACES = frozenset(
+    {
+        "setuptools",
+        "_distutils_hack",
+        "pkg_resources",
+        "distutils-precedence.pth",
+    }
 )
 
 
@@ -56,6 +68,17 @@ class BuildBackendTreeVerification:
     missing: tuple[str, ...] = ()
     modified: tuple[str, ...] = ()
     unexpected: tuple[str, ...] = ()
+    unsafe: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class BuildBackendPurgeResult:
+    """Result of removing inherited backend traces before child Python starts."""
+
+    valid: bool
+    message: str
+    removed: tuple[str, ...] = ()
+    remaining: tuple[str, ...] = ()
     unsafe: tuple[str, ...] = ()
 
 
@@ -162,28 +185,28 @@ def verify_installed_build_backend(
 
     actual_hashes: dict[str, str] = {}
     unsafe: list[str] = []
-    known_roots = (
-        site_packages / "setuptools",
-        site_packages / "_distutils_hack",
-        site_packages / "distutils-precedence.pth",
-        site_packages / "pkg_resources",
-        site_packages / "easy_install.py",
-        site_packages / dist_info_root,
+    direct_names = _directory_names_no_follow(
+        site_packages,
+        "site-packages",
+        unsafe,
     )
-    for root in known_roots:
+    trace_names = tuple(
+        name for name in direct_names if _is_build_backend_trace(name)
+    )
+    for name in trace_names:
         _snapshot_known_path(
-            root,
+            site_packages / name,
             site_packages,
-            expected_names,
             actual_hashes,
             unsafe,
         )
-
-    unexpected_dist_info = [
-        path.name
-        for path in _setuptools_dist_info_roots(site_packages, unsafe)
-        if path.name != dist_info_root
-    ]
+    expected_roots = {
+        "setuptools",
+        "_distutils_hack",
+        "distutils-precedence.pth",
+        dist_info_root,
+    }
+    unexpected_roots = set(trace_names) - expected_roots
 
     ignored_generated = {
         f"{dist_info_root}/INSTALLER",
@@ -195,7 +218,7 @@ def verify_installed_build_backend(
     unexpected = tuple(
         sorted(
             (actual_names - expected_names - ignored_generated)
-            | set(unexpected_dist_info)
+            | unexpected_roots
         )
     )
     modified = tuple(
@@ -213,52 +236,156 @@ def verify_installed_build_backend(
     )
 
 
-def verify_build_backend_install_target(
+def purge_build_backend_install_target(
     provision: BuildBackendProvision,
     environment_root: Path,
     audit_temporary_root: Path,
-) -> BuildBackendTreeVerification:
-    """Reject backend-install targets that could make pip escape the venv.
+) -> BuildBackendPurgeResult:
+    """Remove inherited setuptools traces before any child Python can load them.
 
-    A fresh venv can contain an ensurepip-provided setuptools.  Before pip is
-    allowed to replace it, every existing backend path and every path named by
-    its RECORD must be a non-symlinked, single-link entry inside this audit's
-    temporary venv.
+    Only exact, known direct children of the canonical audit-created
+    ``site-packages`` directory are selected.  Removal is descriptor-relative;
+    nested links are unlinked rather than followed and hard links lose only the
+    in-venv directory entry.
     """
     if provision.lock.name != "setuptools":
-        return _tree_verification(
+        return _purge_result(
             unsafe=(
-                "install-target verification supports only the locked "
+                "install-target purge supports only the locked "
                 f"setuptools backend, not {provision.lock.name}",
             )
         )
     try:
-        environment, site_packages = _audit_venv_paths(
+        _environment, site_packages = _audit_venv_paths(
             environment_root,
             audit_temporary_root,
         )
     except BuildBackendError as error:
-        return _tree_verification(unsafe=(str(error),))
+        return _purge_result(unsafe=(str(error),))
 
     unsafe: list[str] = []
-    roots = [
-        site_packages / "setuptools",
-        site_packages / "_distutils_hack",
-        site_packages / "distutils-precedence.pth",
-        site_packages / "pkg_resources",
-        site_packages / "easy_install.py",
-        *_setuptools_dist_info_roots(site_packages, unsafe),
-    ]
-    for root in dict.fromkeys(roots):
-        _inspect_preinstall_path(root, site_packages, unsafe)
-    for dist_info in roots[5:]:
-        _validate_existing_record(
-            dist_info / "RECORD",
-            site_packages,
-            environment,
+    removed: list[str] = []
+    descriptor: int | None = None
+    try:
+        descriptor = _open_directory_no_follow(site_packages)
+        initial_names = _directory_names_from_fd(
+            descriptor,
+            "site-packages",
             unsafe,
         )
-    return _tree_verification(unsafe=tuple(sorted(set(unsafe))))
+        for name in initial_names:
+            if not _is_build_backend_trace(name):
+                continue
+            if _remove_entry_at(descriptor, name, name, unsafe):
+                removed.append(name)
+        final_names = _directory_names_from_fd(
+            descriptor,
+            "site-packages after purge",
+            unsafe,
+        )
+        remaining = tuple(
+            sorted(name for name in final_names if _is_build_backend_trace(name))
+        )
+    except BuildBackendError as error:
+        unsafe.append(str(error))
+        remaining = ()
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+    return _purge_result(
+        removed=tuple(sorted(removed)),
+        remaining=remaining,
+        unsafe=tuple(sorted(set(unsafe))),
+    )
+
+
+def _is_build_backend_trace(name: str) -> bool:
+    folded = name.casefold()
+    return (
+        folded in _FIXED_BUILD_BACKEND_TRACES
+        or _SETUPTOOLS_DIST_INFO_PATTERN.fullmatch(name) is not None
+        or _EASY_INSTALL_PATTERN.fullmatch(name) is not None
+    )
+
+
+def _open_directory_no_follow(path: Path, *, dir_fd: int | None = None) -> int:
+    if not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
+        raise BuildBackendError(
+            "platform lacks required no-follow directory operations"
+        )
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        descriptor = os.open(path, flags, dir_fd=dir_fd)
+    except OSError as error:
+        raise BuildBackendError(
+            f"cannot open directory without following links {path}: {error}"
+        ) from error
+    metadata = os.fstat(descriptor)
+    if not stat.S_ISDIR(metadata.st_mode):
+        os.close(descriptor)
+        raise BuildBackendError(f"not a directory after no-follow open: {path}")
+    return descriptor
+
+
+def _directory_names_from_fd(
+    descriptor: int,
+    label: str,
+    unsafe: list[str],
+) -> tuple[str, ...]:
+    try:
+        with os.scandir(descriptor) as iterator:
+            return tuple(sorted(entry.name for entry in iterator))
+    except OSError as error:
+        unsafe.append(f"cannot scan {label} without following links: {error}")
+        return ()
+
+
+def _remove_entry_at(
+    parent_fd: int,
+    name: str,
+    label: str,
+    unsafe: list[str],
+) -> bool:
+    if not name or name in {".", ".."} or "/" in name or "\\" in name:
+        unsafe.append(f"refused unsafe purge entry name: {label}")
+        return False
+    try:
+        metadata = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return True
+    except OSError as error:
+        unsafe.append(f"cannot lstat purge entry {label}: {error}")
+        return False
+    if not stat.S_ISDIR(metadata.st_mode):
+        try:
+            os.unlink(name, dir_fd=parent_fd)
+            return True
+        except OSError as error:
+            unsafe.append(f"cannot unlink purge entry {label}: {error}")
+            return False
+
+    child_fd: int | None = None
+    try:
+        child_fd = _open_directory_no_follow(Path(name), dir_fd=parent_fd)
+        children = _directory_names_from_fd(child_fd, label, unsafe)
+        children_removed = all(
+            _remove_entry_at(child_fd, child, f"{label}/{child}", unsafe)
+            for child in children
+        )
+    except BuildBackendError as error:
+        unsafe.append(str(error))
+        children_removed = False
+    finally:
+        if child_fd is not None:
+            os.close(child_fd)
+    if not children_removed:
+        return False
+    try:
+        os.rmdir(name, dir_fd=parent_fd)
+        return True
+    except OSError as error:
+        unsafe.append(f"cannot remove purge directory {label}: {error}")
+        return False
 
 
 def _audit_venv_paths(
@@ -326,18 +453,6 @@ def _require_directory_chain(anchor: Path, target: Path, label: str) -> None:
             raise BuildBackendError(f"non-directory in {label} path: {current}")
 
 
-def _setuptools_dist_info_roots(
-    site_packages: Path,
-    unsafe: list[str],
-) -> list[Path]:
-    names = _directory_names_no_follow(site_packages, "site-packages", unsafe)
-    return [
-        site_packages / name
-        for name in names
-        if name.startswith("setuptools-") and name.endswith(".dist-info")
-    ]
-
-
 def _locked_tree(
     provision: BuildBackendProvision,
 ) -> tuple[dict[str, str], set[str], str]:
@@ -390,98 +505,9 @@ def _locked_tree(
     return expected_hashes, expected_names, dist_info_root
 
 
-def _inspect_preinstall_path(
-    path: Path,
-    site_packages: Path,
-    unsafe: list[str],
-) -> None:
-    relative = path.relative_to(site_packages).as_posix()
-    try:
-        metadata = path.lstat()
-    except FileNotFoundError:
-        return
-    except OSError as error:
-        unsafe.append(f"cannot lstat preinstall path {relative}: {error}")
-        return
-    if stat.S_ISLNK(metadata.st_mode):
-        unsafe.append(f"symbolic link in preinstall build-backend tree: {relative}")
-        return
-    if stat.S_ISREG(metadata.st_mode):
-        if metadata.st_nlink != 1:
-            unsafe.append(f"hard-linked preinstall build-backend file: {relative}")
-        return
-    if not stat.S_ISDIR(metadata.st_mode):
-        unsafe.append(f"non-regular preinstall build-backend entry: {relative}")
-        return
-    for name in _directory_names_no_follow(path, relative, unsafe):
-        _inspect_preinstall_path(path / name, site_packages, unsafe)
-
-
-def _validate_existing_record(
-    record_path: Path,
-    site_packages: Path,
-    environment: Path,
-    unsafe: list[str],
-) -> None:
-    try:
-        metadata = record_path.lstat()
-    except FileNotFoundError:
-        return
-    except OSError as error:
-        unsafe.append(f"cannot lstat existing backend RECORD: {error}")
-        return
-    if not stat.S_ISREG(metadata.st_mode) or stat.S_ISLNK(metadata.st_mode):
-        unsafe.append(f"unsafe existing backend RECORD: {record_path.name}")
-        return
-    try:
-        content = _read_regular_no_follow(record_path).decode("utf-8")
-        rows = csv.reader(io.StringIO(content))
-        recorded_paths = [row[0] for row in rows if row]
-    except (BuildBackendError, UnicodeError, csv.Error) as error:
-        unsafe.append(f"cannot safely read existing backend RECORD: {error}")
-        return
-    for recorded in recorded_paths:
-        pure_path = PurePosixPath(recorded)
-        if pure_path.is_absolute() or "\\" in recorded:
-            unsafe.append(f"unsafe path in existing backend RECORD: {recorded}")
-            continue
-        candidate = Path(
-            os.path.abspath(site_packages.joinpath(*pure_path.parts))
-        )
-        if not candidate.is_relative_to(environment):
-            unsafe.append(f"backend RECORD path escapes audit venv: {recorded}")
-            continue
-        _validate_existing_path_chain(environment, candidate, recorded, unsafe)
-
-
-def _validate_existing_path_chain(
-    anchor: Path,
-    target: Path,
-    recorded: str,
-    unsafe: list[str],
-) -> None:
-    current = anchor
-    for part in target.relative_to(anchor).parts:
-        current /= part
-        try:
-            metadata = current.lstat()
-        except FileNotFoundError:
-            return
-        except OSError as error:
-            unsafe.append(f"cannot lstat backend RECORD path {recorded}: {error}")
-            return
-        if stat.S_ISLNK(metadata.st_mode):
-            unsafe.append(f"symbolic link in backend RECORD path: {recorded}")
-            return
-        if stat.S_ISREG(metadata.st_mode) and metadata.st_nlink != 1:
-            unsafe.append(f"hard link in backend RECORD path: {recorded}")
-            return
-
-
 def _snapshot_known_path(
     path: Path,
     site_packages: Path,
-    expected_names: set[str],
     files: dict[str, str],
     unsafe: list[str],
 ) -> None:
@@ -493,13 +519,18 @@ def _snapshot_known_path(
     except OSError as error:
         unsafe.append(f"cannot lstat {relative}: {error}")
         return
+    is_bytecode_cache = path.name == "__pycache__"
+    if is_bytecode_cache:
+        unsafe.append(f"build-backend bytecode cache is forbidden: {relative}")
     if stat.S_ISLNK(metadata.st_mode):
         unsafe.append(f"symbolic link in build-backend tree: {relative}")
         return
     if stat.S_ISREG(metadata.st_mode):
         if path.suffix == ".pyc":
-            if not _is_expected_bytecode(path, site_packages, expected_names):
-                unsafe.append(f"unexpected build-backend bytecode: {relative}")
+            if metadata.st_nlink != 1:
+                unsafe.append(f"hard-linked build-backend bytecode: {relative}")
+            else:
+                unsafe.append(f"build-backend bytecode is forbidden: {relative}")
             return
         digest = _hash_no_follow(path, relative, unsafe)
         if digest is not None:
@@ -512,23 +543,9 @@ def _snapshot_known_path(
         _snapshot_known_path(
             path / name,
             site_packages,
-            expected_names,
             files,
             unsafe,
         )
-
-
-def _is_expected_bytecode(
-    path: Path,
-    site_packages: Path,
-    expected_names: set[str],
-) -> bool:
-    try:
-        source = Path(importlib.util.source_from_cache(str(path)))
-        source_name = source.relative_to(site_packages).as_posix()
-    except (ValueError, OSError):
-        return False
-    return source_name in expected_names
 
 
 def _directory_names_no_follow(
@@ -601,6 +618,34 @@ def _read_regular_no_follow(path: Path) -> bytes:
         raise BuildBackendError(
             f"cannot read build-backend file without following links {path}: {error}"
         ) from error
+
+
+def _purge_result(
+    *,
+    removed: tuple[str, ...] = (),
+    remaining: tuple[str, ...] = (),
+    unsafe: tuple[str, ...] = (),
+) -> BuildBackendPurgeResult:
+    valid = not remaining and not unsafe
+    details: list[str] = []
+    if removed:
+        details.append("removed=" + ", ".join(removed))
+    if remaining:
+        details.append("remaining=" + ", ".join(remaining))
+    if unsafe:
+        details.append("unsafe=" + ", ".join(unsafe))
+    return BuildBackendPurgeResult(
+        valid=valid,
+        message=(
+            "pre-existing build-backend traces purged"
+            + ("; " + "; ".join(details) if details else "")
+            if valid
+            else "build-backend trace purge failed; " + "; ".join(details)
+        ),
+        removed=removed,
+        remaining=remaining,
+        unsafe=unsafe,
+    )
 
 
 def _tree_verification(

@@ -16,8 +16,8 @@ from pathlib import Path
 from auditlib.build_backend import (
     BuildBackendError,
     BuildBackendProvision,
+    purge_build_backend_install_target,
     validate_build_backend_wheelhouse,
-    verify_build_backend_install_target,
     verify_installed_build_backend,
 )
 from auditlib.discovery import (
@@ -516,6 +516,7 @@ def _installed_checks(
                 "--no-input",
                 "--no-index",
                 "--no-deps",
+                "--no-compile",
                 "--no-build-isolation",
                 "-e",
                 asset.path,
@@ -605,6 +606,7 @@ def _installed_checks(
                     "PIP_DISABLE_PIP_VERSION_CHECK": "1",
                     "PIP_NO_INDEX": "1",
                     "PIP_CONFIG_FILE": os.devnull,
+                    "PYTHONDONTWRITEBYTECODE": "1",
                     "PYTHONNOUSERSITE": "1",
                 }
             )
@@ -615,9 +617,9 @@ def _installed_checks(
                 "install",
                 "--disable-pip-version-check",
                 "--no-input",
-                "--force-reinstall",
                 "--no-index",
                 "--no-deps",
+                "--no-compile",
                 "--only-binary=:all:",
                 "--require-hashes",
                 "--find-links",
@@ -625,12 +627,12 @@ def _installed_checks(
                 "-r",
                 str(backend_requirements_path),
             ]
-            install_target = verify_build_backend_install_target(
+            purge_result = purge_build_backend_install_target(
                 build_backend_provision,
                 environment_root,
                 temporary_root,
             )
-            if install_target.valid:
+            if purge_result.valid:
                 backend_result = _run_declared_probe(
                     asset,
                     "installed-build-backend",
@@ -649,8 +651,8 @@ def _installed_checks(
                     stdout="",
                     stderr="",
                     message=(
-                        "refused unsafe build-backend install target; "
-                        f"{install_target.message}"
+                        "refused build-backend install before child Python; "
+                        f"{purge_result.message}"
                     ),
                     execution_context=create_result.execution_context,
                     started=False,
@@ -774,6 +776,7 @@ def _installed_checks(
                     {
                         "CLI_ANYTHING_FORCE_INSTALLED": "1",
                         "PATH": str(command_path.parent),
+                        "PYTHONDONTWRITEBYTECODE": "1",
                         "PYTHONNOUSERSITE": "1",
                     }
                 ),

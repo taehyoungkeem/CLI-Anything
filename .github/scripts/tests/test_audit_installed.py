@@ -384,6 +384,39 @@ def test_installed_tier_uses_hash_locked_wheelhouse_and_reaches_real_help(
         lock,
         raising=False,
     )
+    original_probe = audit_assets._run_declared_probe
+    no_bytecode: dict[str, bool] = {}
+
+    def observe_no_bytecode_policy(
+        asset,
+        probe_id,
+        command,
+        timeout,
+        environment,
+        **kwargs,
+    ):
+        if probe_id in {
+            "installed-build-backend",
+            "editable-install",
+            "installed-console-command",
+        }:
+            no_bytecode[probe_id] = (
+                environment.get("PYTHONDONTWRITEBYTECODE") == "1"
+            )
+        return original_probe(
+            asset,
+            probe_id,
+            command,
+            timeout,
+            environment,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(
+        audit_assets,
+        "_run_declared_probe",
+        observe_no_bytecode_policy,
+    )
     json_out = tmp_path / "audit.json"
     args = _cli_args(repo_root, codex_home, json_out, tmp_path / "audit.md")
     args.extend(["--build-backend-wheelhouse", str(wheelhouse)])
@@ -402,15 +435,191 @@ def test_installed_tier_uses_hash_locked_wheelhouse_and_reaches_real_help(
     assert installed["installed-console-command"]["status"] == "PASS"
     assert "isolated fixture help" in installed["installed-console-command"]["message"]
     assert "--no-index" in installed["installed-build-backend"]["command"]
+    assert "--no-compile" in installed["installed-build-backend"]["command"]
     assert "--require-hashes" in installed["installed-build-backend"]["command"]
     assert "--no-index" in installed["editable-install"]["command"]
     assert "--no-deps" in installed["editable-install"]["command"]
+    assert "--no-compile" in installed["editable-install"]["command"]
     assert "--no-build-isolation" in installed["editable-install"]["command"]
+    assert no_bytecode == {
+        "installed-build-backend": True,
+        "editable-install": True,
+        "installed-console-command": True,
+    }
     assert all(check["outcome"] == "success" for check in installed.values())
     assert "127.0.0.1:1" not in report_text
 
 
-def test_build_backend_force_reinstalls_locked_wheel_over_same_version(
+def test_executable_pth_is_purged_before_child_python_starts(
+    tmp_path, monkeypatch
+):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    _minimal_harness(repo_root)
+    codex_home.mkdir()
+    wheelhouse, lock = _wheelhouse_and_lock(tmp_path)
+    monkeypatch.setattr(audit_assets, "BUILD_BACKEND_LOCK_PATH", lock)
+    side_effect = tmp_path / "pth-side-effect"
+    original_probe = audit_assets._run_declared_probe
+    trace_absent_before_backend = False
+
+    def plant_executable_pth(
+        asset,
+        probe_id,
+        command,
+        timeout,
+        environment,
+        **kwargs,
+    ):
+        nonlocal trace_absent_before_backend
+        if probe_id == "installed-build-backend":
+            environment_root = Path(command[0]).parent.parent
+            trace_absent_before_backend = not os.path.lexists(
+                _test_site_packages(environment_root)
+                / "distutils-precedence.pth"
+            )
+        result = original_probe(
+            asset,
+            probe_id,
+            command,
+            timeout,
+            environment,
+            **kwargs,
+        )
+        if probe_id == "installed-environment" and result.status is Status.PASS:
+            environment_root = Path(command[-1])
+            executable_pth = (
+                _test_site_packages(environment_root)
+                / "distutils-precedence.pth"
+            )
+            executable_pth.write_text(
+                "import pathlib; "
+                f"pathlib.Path({str(side_effect)!r}).touch()\n",
+                encoding="utf-8",
+            )
+        return result
+
+    monkeypatch.setattr(
+        audit_assets,
+        "_run_declared_probe",
+        plant_executable_pth,
+    )
+    json_out = tmp_path / "audit.json"
+    args = _cli_args(repo_root, codex_home, json_out, tmp_path / "audit.md")
+    args.extend(["--build-backend-wheelhouse", str(wheelhouse)])
+
+    audit_main(args)
+
+    installed = {
+        check["check_id"]: check
+        for check in json.loads(json_out.read_text(encoding="utf-8"))["checks"]
+        if check["profile"] == "installed"
+    }
+    assert trace_absent_before_backend is True
+    assert side_effect.exists() is False
+    assert installed["installed-build-backend"]["status"] == "PASS"
+    assert installed["editable-install"]["status"] == "PASS"
+    assert installed["installed-console-command"]["status"] == "PASS"
+
+
+def test_nested_links_are_purged_without_touching_outside_before_backend(
+    tmp_path, monkeypatch
+):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    _minimal_harness(repo_root)
+    codex_home.mkdir()
+    wheelhouse, lock = _wheelhouse_and_lock(tmp_path)
+    monkeypatch.setattr(audit_assets, "BUILD_BACKEND_LOCK_PATH", lock)
+    outside_directory = tmp_path / "outside-directory"
+    outside_directory.mkdir()
+    outside_nested = outside_directory / "keep.txt"
+    outside_nested.write_text("outside directory sentinel\n", encoding="utf-8")
+    outside_hardlink = tmp_path / "outside-hardlink.py"
+    outside_hardlink.write_text("outside hardlink sentinel\n", encoding="utf-8")
+    nested_original = outside_nested.read_bytes()
+    hardlink_original = outside_hardlink.read_bytes()
+    original_probe = audit_assets._run_declared_probe
+    backend_started = False
+    traces_absent_before_backend = False
+
+    def plant_nested_links(
+        asset,
+        probe_id,
+        command,
+        timeout,
+        environment,
+        **kwargs,
+    ):
+        nonlocal backend_started, traces_absent_before_backend
+        if probe_id == "installed-build-backend":
+            backend_started = True
+            environment_root = Path(command[0]).parent.parent
+            site_packages = _test_site_packages(environment_root)
+            traces_absent_before_backend = not any(
+                os.path.lexists(site_packages / name)
+                for name in (
+                    "setuptools",
+                    "_distutils_hack",
+                    "setuptools-0.0.dist-info",
+                    "easy-install.pth",
+                )
+            )
+        result = original_probe(
+            asset,
+            probe_id,
+            command,
+            timeout,
+            environment,
+            **kwargs,
+        )
+        if probe_id == "installed-environment" and result.status is Status.PASS:
+            environment_root = Path(command[-1])
+            site_packages = _test_site_packages(environment_root)
+            nested = site_packages / "setuptools" / "nested"
+            nested.mkdir(parents=True)
+            (nested / "outside-directory").symlink_to(
+                outside_directory,
+                target_is_directory=True,
+            )
+            os.link(outside_hardlink, nested / "outside-hardlink.py")
+            (site_packages / "_distutils_hack").symlink_to(
+                outside_directory,
+                target_is_directory=True,
+            )
+            dist_info = site_packages / "setuptools-0.0.dist-info"
+            dist_info.mkdir()
+            (dist_info / "outside-file").symlink_to(outside_nested)
+            (site_packages / "easy-install.pth").write_text(
+                "benign local trace\n",
+                encoding="utf-8",
+            )
+        return result
+
+    monkeypatch.setattr(
+        audit_assets,
+        "_run_declared_probe",
+        plant_nested_links,
+    )
+    json_out = tmp_path / "audit.json"
+    args = _cli_args(repo_root, codex_home, json_out, tmp_path / "audit.md")
+    args.extend(["--build-backend-wheelhouse", str(wheelhouse)])
+
+    audit_main(args)
+
+    installed = {
+        check["check_id"]: check
+        for check in json.loads(json_out.read_text(encoding="utf-8"))["checks"]
+        if check["profile"] == "installed"
+    }
+    assert backend_started is True
+    assert traces_absent_before_backend is True
+    assert installed["installed-build-backend"]["status"] == "PASS"
+    assert outside_nested.read_bytes() == nested_original
+    assert outside_hardlink.read_bytes() == hardlink_original
+
+
+def test_build_backend_purges_same_version_before_locked_install(
     tmp_path, monkeypatch
 ):
     repo_root = tmp_path / "repo"
@@ -431,6 +640,18 @@ def test_build_backend_force_reinstalls_locked_wheel_over_same_version(
         environment,
         **kwargs,
     ):
+        if probe_id == "installed-build-backend":
+            environment_root = Path(command[0]).parent.parent
+            site_packages = _test_site_packages(environment_root)
+            observation["trace_absent_before_backend"] = not any(
+                os.path.lexists(site_packages / name)
+                for name in (
+                    "setuptools",
+                    "_distutils_hack",
+                    f"setuptools-{SETUPTOOLS_VERSION}.dist-info",
+                    "distutils-precedence.pth",
+                )
+            )
         result = original_probe(
             asset,
             probe_id,
@@ -480,13 +701,14 @@ def test_build_backend_force_reinstalls_locked_wheel_over_same_version(
         check for check in checks if check["check_id"] == "installed-build-backend"
     )
     assert backend["status"] == "PASS"
-    assert "--force-reinstall" in backend["command"]
+    assert "--force-reinstall" not in backend["command"]
+    assert observation["trace_absent_before_backend"] is True
     assert observation["marker_removed"] is True
     assert "--require-hashes" in observation["command"]
     assert "--no-index" in observation["command"]
 
 
-def test_untracked_setuptools_file_fails_closed_before_target_setup(
+def test_preexisting_untracked_setuptools_file_is_purged_before_target_setup(
     tmp_path, monkeypatch
 ):
     repo_root = tmp_path / "repo"
@@ -549,12 +771,11 @@ def test_untracked_setuptools_file_fails_closed_before_target_setup(
         if check["profile"] == "installed"
     }
     backend = installed["installed-build-backend"]
-    assert backend["status"] == "FAIL"
-    assert backend["outcome"] == "missing-build-backend"
-    assert "_audit_marker.py" in backend["message"]
-    assert installed["editable-install"]["status"] == "BLOCKED"
-    assert installed["installed-console-command"]["status"] == "BLOCKED"
-    assert not setup_marker.exists()
+    assert backend["status"] == "PASS"
+    assert backend["outcome"] == "success"
+    assert installed["editable-install"]["status"] == "PASS"
+    assert installed["installed-console-command"]["status"] == "PASS"
+    assert setup_marker.exists()
 
 
 def test_mutated_setuptools_metadata_fails_closed_before_target_setup(
@@ -632,6 +853,62 @@ def test_untracked_backend_bytecode_fails_closed_before_target_setup(
     assert not setup_marker.exists()
 
 
+def test_source_corresponding_arbitrary_bytecode_fails_closed(
+    tmp_path, monkeypatch
+):
+    def replace_expected_bytecode(
+        _environment_root: Path,
+        site_packages: Path,
+    ) -> None:
+        cache = site_packages / "setuptools" / "__pycache__"
+        cache.mkdir(exist_ok=True)
+        bytecode = cache / f"__init__.{sys.implementation.cache_tag}.pyc"
+        bytecode.write_bytes(b"arbitrary source-corresponding bytecode")
+
+    installed, setup_marker = _audit_after_backend_mutation(
+        tmp_path,
+        monkeypatch,
+        replace_expected_bytecode,
+    )
+
+    backend = installed["installed-build-backend"]
+    assert backend["status"] == "FAIL"
+    assert "bytecode" in backend["message"]
+    assert installed["editable-install"]["status"] == "BLOCKED"
+    assert not setup_marker.exists()
+
+
+def test_source_corresponding_bytecode_hardlink_fails_without_touching_outside(
+    tmp_path, monkeypatch
+):
+    outside = tmp_path / "outside-bytecode.pyc"
+    outside.write_bytes(b"outside bytecode hardlink sentinel")
+    original = outside.read_bytes()
+
+    def hardlink_expected_bytecode(
+        _environment_root: Path,
+        site_packages: Path,
+    ) -> None:
+        cache = site_packages / "setuptools" / "__pycache__"
+        cache.mkdir(exist_ok=True)
+        bytecode = cache / f"__init__.{sys.implementation.cache_tag}.pyc"
+        bytecode.unlink(missing_ok=True)
+        os.link(outside, bytecode)
+
+    installed, setup_marker = _audit_after_backend_mutation(
+        tmp_path,
+        monkeypatch,
+        hardlink_expected_bytecode,
+    )
+
+    backend = installed["installed-build-backend"]
+    assert backend["status"] == "FAIL"
+    assert "bytecode" in backend["message"]
+    assert installed["editable-install"]["status"] == "BLOCKED"
+    assert not setup_marker.exists()
+    assert outside.read_bytes() == original
+
+
 def test_legacy_setuptools_python_file_fails_closed_before_target_setup(
     tmp_path, monkeypatch
 ):
@@ -652,6 +929,28 @@ def test_legacy_setuptools_python_file_fails_closed_before_target_setup(
     backend = installed["installed-build-backend"]
     assert backend["status"] == "FAIL"
     assert "pkg_resources/_audit_marker.py" in backend["message"]
+    assert installed["editable-install"]["status"] == "BLOCKED"
+    assert not setup_marker.exists()
+
+
+def test_legacy_easy_install_pth_fails_closed_before_target_setup(
+    tmp_path, monkeypatch
+):
+    def add_legacy_pth(_environment_root: Path, site_packages: Path) -> None:
+        (site_packages / "easy-install.pth").write_text(
+            "benign unexpected legacy trace\n",
+            encoding="utf-8",
+        )
+
+    installed, setup_marker = _audit_after_backend_mutation(
+        tmp_path,
+        monkeypatch,
+        add_legacy_pth,
+    )
+
+    backend = installed["installed-build-backend"]
+    assert backend["status"] == "FAIL"
+    assert "easy-install.pth" in backend["message"]
     assert installed["editable-install"]["status"] == "BLOCKED"
     assert not setup_marker.exists()
 
@@ -708,7 +1007,7 @@ def test_symlinked_venv_path_is_rejected_before_target_setup(
     assert not setup_marker.exists()
 
 
-def test_preexisting_backend_symlink_is_rejected_before_pip_touches_outside(
+def test_preexisting_backend_symlink_is_purged_without_touching_outside(
     tmp_path, monkeypatch
 ):
     repo_root = tmp_path / "repo"
@@ -777,11 +1076,11 @@ def test_preexisting_backend_symlink_is_rejected_before_pip_touches_outside(
         if check["profile"] == "installed"
     }
     backend = installed["installed-build-backend"]
-    assert backend["status"] == "FAIL"
-    assert "symbolic link" in backend["message"]
-    assert installed["editable-install"]["status"] == "BLOCKED"
-    assert backend_spawned is False
-    assert not setup_marker.exists()
+    assert backend["status"] == "PASS"
+    assert installed["editable-install"]["status"] == "PASS"
+    assert installed["installed-console-command"]["status"] == "PASS"
+    assert backend_spawned is True
+    assert setup_marker.exists()
     assert original_init is not None
     assert (outside_package / "__init__.py").read_bytes() == original_init
 
