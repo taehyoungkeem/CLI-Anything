@@ -1557,6 +1557,36 @@ def test_offline_cli_refuses_unsafe_test_action_declarations(tmp_path):
     assert not marker.exists()
 
 
+def test_default_offline_source_scan_does_not_follow_test_file_symlink(tmp_path):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    harness = _harness(repo_root)
+    outside = tmp_path / "outside-test.py"
+    outside.write_text("def test_send():\n    pass\n", encoding="utf-8")
+    test_path = harness / "cli_anything" / "demo" / "tests" / "test_core.py"
+    test_path.unlink()
+    test_path.symlink_to(outside)
+    codex_home.mkdir()
+    json_out = tmp_path / "audit.json"
+    args = _cli_args(
+        repo_root,
+        codex_home,
+        "offline",
+        json_out,
+        tmp_path / "audit.md",
+    )
+    args.extend(["--select", "harness:demo"])
+
+    audit_main(args)
+
+    checks = json.loads(json_out.read_text(encoding="utf-8"))["checks"]
+    offline = next(check for check in checks if check["check_id"] == "offline-tests")
+    assert offline["status"] == "BLOCKED"
+    assert offline["outcome"] == "policy-blocked"
+    assert "unsafe action: send" not in offline["message"]
+    assert outside.read_bytes() == b"def test_send():\n    pass\n"
+
+
 def test_backend_cli_keeps_an_undeclared_probe_blocked(tmp_path):
     repo_root = tmp_path / "repo"
     codex_home = tmp_path / "codex"

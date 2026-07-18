@@ -40,6 +40,7 @@ from auditlib.discovery import (
     discover_harnesses,
     discover_skills,
     hash_tree,
+    read_python_source_no_follow,
 )
 from auditlib.execution import (
     BLOCKED_CONTEXT,
@@ -1197,7 +1198,7 @@ def _unsafe_source_action(
     )
     for path in paths:
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
+            tree = ast.parse(read_python_source_no_follow(path), filename=str(path))
         except (OSError, UnicodeError, SyntaxError):
             continue
         for node in ast.walk(tree):

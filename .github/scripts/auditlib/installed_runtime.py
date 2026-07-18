@@ -24,7 +24,7 @@ from packaging.utils import canonicalize_name, parse_wheel_filename
 from packaging.version import InvalidVersion, Version
 
 from .build_backend import BuildBackendProvision
-from .discovery import HarnessAsset
+from .discovery import HarnessAsset, read_python_source_no_follow
 from .execution import BLOCKED_CONTEXT, UNISOLATED_CONTEXT, ExecutionResult
 from .models import CheckResult, OutcomeCategory, Severity, Status
 
@@ -202,7 +202,9 @@ def static_console_command(setup_path: Path) -> str:
 
 def _static_setup_metadata(setup_path: Path) -> _StaticSetupMetadata:
     try:
-        tree = ast.parse(setup_path.read_text(encoding="utf-8"))
+        tree = ast.parse(
+            read_python_source_no_follow(setup_path), filename=str(setup_path)
+        )
     except (OSError, UnicodeError, SyntaxError) as error:
         raise InstalledRuntimeError(
             f"cannot statically read setup.py {setup_path}: {error}"

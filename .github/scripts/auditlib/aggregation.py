@@ -126,10 +126,18 @@ def aggregate_reports(
             raise AggregationError(
                 f"operational report {index} static checks differ from canonical"
             )
+        report_operational: list[
+            tuple[tuple[str, str, str, int], CheckResult]
+        ] = []
         for check in report.checks:
-            if check.tier not in {2, 3}:
-                continue
             key = _check_key(check)
+            if check.tier in {2, 3}:
+                report_operational.append((key, check))
+        if not report_operational:
+            raise AggregationError(
+                f"operational report {index} contains no Tier 2/3 rows"
+            )
+        for key, check in report_operational:
             previous = operational.get(key)
             if previous is None:
                 operational[key] = check

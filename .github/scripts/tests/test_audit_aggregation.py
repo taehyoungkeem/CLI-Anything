@@ -162,6 +162,20 @@ def test_aggregate_accepts_an_exact_operational_inventory_subset():
     assert len([check for check in aggregate.checks if check.tier <= 1]) == 4
 
 
+def test_aggregate_rejects_operational_report_without_tier_2_or_3_rows():
+    with pytest.raises(AggregationError, match="no Tier 2/3"):
+        aggregate_reports(_report(), [_report()])
+
+
+def test_aggregate_rejects_invalid_tier_in_operational_report_api():
+    invalid = _operational_check(
+        "harness:alpha", "offline-tests", "offline", 4, Status.FAIL
+    )
+
+    with pytest.raises(AggregationError, match="valid tier"):
+        aggregate_reports(_report(), [_report(invalid)])
+
+
 def test_aggregate_rejects_subset_with_incomplete_static_coverage():
     subset = _subset_report(ASSETS[0])
     incomplete = AuditReport(subset.assets, subset.checks[:-1])
@@ -368,7 +382,7 @@ def test_aggregate_suppresses_identical_duplicate_static_rows():
     static_rows = _static_checks()
     canonical = AuditReport(ASSETS, (*static_rows, static_rows[0]))
 
-    aggregate = aggregate_reports(canonical, [_report()])
+    aggregate = aggregate_reports(canonical, [])
 
     assert len([check for check in aggregate.checks if check.tier <= 1]) == 4
 

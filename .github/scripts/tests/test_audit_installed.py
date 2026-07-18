@@ -1520,6 +1520,35 @@ def test_installed_tier_classifies_unsafe_setup_without_installing_it(
     )
 
 
+def test_default_installed_source_scan_does_not_follow_setup_symlink(tmp_path):
+    repo_root = tmp_path / "repo"
+    codex_home = tmp_path / "codex"
+    harness = _minimal_harness(repo_root)
+    setup_path = harness / "setup.py"
+    outside = tmp_path / "outside-setup.py"
+    original = setup_path.read_bytes()
+    outside.write_bytes(original)
+    setup_path.unlink()
+    setup_path.symlink_to(outside)
+    codex_home.mkdir()
+    json_out = tmp_path / "audit.json"
+    args = _cli_args(repo_root, codex_home, json_out, tmp_path / "audit.md")
+    args.remove("--allow-unisolated-execution")
+
+    audit_main(args)
+
+    checks = json.loads(json_out.read_text(encoding="utf-8"))["checks"]
+    runtime = next(
+        check
+        for check in checks
+        if check["asset_id"] == "harness:demo"
+        and check["check_id"] == "installed-runtime-dependencies"
+    )
+    assert runtime["status"] == "BLOCKED"
+    assert "cannot statically read setup.py" in runtime["message"]
+    assert outside.read_bytes() == original
+
+
 @pytest.mark.parametrize(
     ("result", "stage", "expected"),
     (

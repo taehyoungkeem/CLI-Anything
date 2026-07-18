@@ -1746,10 +1746,11 @@ python3 .github/scripts/audit_baseline.py generate \
 
 Use one complete static report as the canonical Tier 0/1 source, then repeat
 `--operational-report` for selected offline, installed, or backend runs. Every
-operational report must contain the same complete inventory and the same static
-rows. Equivalent operational rows are deduplicated even when measured duration
-differs; inventory drift, static drift, orphan checks, and conflicting result
-or evidence rows are rejected.
+operational report must contain an exact subset of the canonical inventory,
+all corresponding canonical static rows, and at least one Tier 2/3 row.
+Equivalent operational rows are deduplicated even when measured duration
+differs; unknown inventory entries, static drift, invalid tiers, orphan checks,
+and conflicting result or evidence rows are rejected.
 
 ```bash
 python3 .github/scripts/aggregate_audit_reports.py \
