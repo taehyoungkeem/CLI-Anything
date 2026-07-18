@@ -39,18 +39,16 @@ def _operational_semantic_payload(check: CheckResult) -> str:
     )
 
 
-def _inventory_payload(report: AuditReport) -> tuple[str, ...]:
-    return tuple(
-        sorted(
-            json.dumps(
-                asset.to_dict(),
-                ensure_ascii=False,
-                separators=(",", ":"),
-                sort_keys=True,
-            )
-            for asset in report.assets
+def _inventory_payload(report: AuditReport) -> dict[str, str]:
+    return {
+        asset.asset_id: json.dumps(
+            asset.to_dict(),
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
         )
-    )
+        for asset in report.assets
+    }
 
 
 def _check_key(check: CheckResult) -> tuple[str, str, str, int]:
@@ -105,7 +103,12 @@ def aggregate_reports(
     canonical_static_payload = _payload_map(canonical_static)
     operational: dict[tuple[str, str, str, int], CheckResult] = {}
     for index, report in enumerate(operational_reports, start=1):
-        if _inventory_payload(report) != canonical_inventory:
+        report_inventory = _inventory_payload(report)
+        if any(
+            asset_id not in canonical_inventory
+            or payload != canonical_inventory[asset_id]
+            for asset_id, payload in report_inventory.items()
+        ):
             raise AggregationError(
                 f"operational report {index} inventory differs from canonical"
             )
@@ -114,7 +117,12 @@ def aggregate_reports(
             tiers=frozenset({0, 1}),
             label="static",
         )
-        if _payload_map(report_static) != canonical_static_payload:
+        expected_static_payload = {
+            key: payload
+            for key, payload in canonical_static_payload.items()
+            if key[0] in report_inventory
+        }
+        if _payload_map(report_static) != expected_static_payload:
             raise AggregationError(
                 f"operational report {index} static checks differ from canonical"
             )

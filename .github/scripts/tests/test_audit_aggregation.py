@@ -80,6 +80,15 @@ def _report(*extra_checks: CheckResult) -> AuditReport:
     return AuditReport(ASSETS, (*_static_checks(), *extra_checks))
 
 
+def _subset_report(
+    asset: Asset, *extra_checks: CheckResult
+) -> AuditReport:
+    static_checks = tuple(
+        check for check in _static_checks() if check.asset_id == asset.asset_id
+    )
+    return AuditReport((asset,), (*static_checks, *extra_checks))
+
+
 def _write_report(path, report: AuditReport, *, temp_root: str | None = None):
     payload = report.to_dict()
     if temp_root is not None:
@@ -133,6 +142,41 @@ def test_aggregate_rejects_inventory_drift():
 
     with pytest.raises(AggregationError, match="inventory"):
         aggregate_reports(_report(), [operational])
+
+
+def test_aggregate_accepts_an_exact_operational_inventory_subset():
+    offline = _operational_check(
+        "harness:alpha", "offline-tests", "offline", 3, Status.FAIL
+    )
+
+    aggregate = aggregate_reports(
+        _report(), [_subset_report(ASSETS[0], offline)]
+    )
+
+    assert aggregate.assets == ASSETS
+    assert any(
+        check.asset_id == "harness:alpha"
+        and check.check_id == "offline-tests"
+        for check in aggregate.checks
+    )
+    assert len([check for check in aggregate.checks if check.tier <= 1]) == 4
+
+
+def test_aggregate_rejects_subset_with_incomplete_static_coverage():
+    subset = _subset_report(ASSETS[0])
+    incomplete = AuditReport(subset.assets, subset.checks[:-1])
+
+    with pytest.raises(AggregationError, match="static"):
+        aggregate_reports(_report(), [incomplete])
+
+
+def test_aggregate_rejects_unknown_operational_inventory_subset():
+    unknown = Asset(
+        "harness:unknown", "harness", "/repo/unknown", "repository"
+    )
+
+    with pytest.raises(AggregationError, match="inventory"):
+        aggregate_reports(_report(), [_subset_report(unknown)])
 
 
 def test_aggregate_rejects_static_check_drift():

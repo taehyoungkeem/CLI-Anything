@@ -27,7 +27,10 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         action="append",
         default=[],
-        help="JSON report containing the same inventory plus Tier 2/3 checks",
+        help=(
+            "JSON report containing an exact canonical inventory subset plus "
+            "Tier 2/3 checks"
+        ),
     )
     parser.add_argument("--json-out", type=Path, required=True)
     parser.add_argument("--markdown-out", type=Path, required=True)
