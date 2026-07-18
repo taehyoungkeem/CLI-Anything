@@ -80,6 +80,32 @@ def test_new_required_failure_fails_the_gate(tmp_path):
     assert comparison.exit_code == 1
 
 
+def test_new_occurrence_within_existing_failure_fails_the_gate(tmp_path):
+    repo_root = tmp_path / "repo"
+    baseline_report = _report(repo_root, failures=("security-unsafe-xml",))
+    baseline_report["checks"][0]["message"] = (
+        f"{repo_root}/parser.py:10 unsafe XML parser call"
+    )
+    baseline = audit_baseline.generate_baseline(baseline_report, repo_root)
+    current = _report(repo_root, failures=("security-unsafe-xml",))
+    current["checks"][0]["message"] = (
+        f"{repo_root}/parser.py:10 unsafe XML parser call; "
+        f"{repo_root}/parser.py:20 unsafe XML parser call"
+    )
+
+    comparison = audit_baseline.compare_baseline(
+        baseline,
+        current,
+        repo_root,
+        audit_exit=1,
+    )
+
+    assert comparison.ok is False
+    assert len(comparison.new_required_failures) == 1
+    assert len(comparison.resolved_required_failures) == 1
+    assert comparison.exit_code == 1
+
+
 def test_resolved_required_failure_is_allowed(tmp_path):
     repo_root = tmp_path / "repo"
     baseline = audit_baseline.generate_baseline(

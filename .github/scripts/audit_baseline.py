@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SCOPE = "repository"
 _SEVERITIES = frozenset({"INFO", "WARNING", "ERROR"})
 _STATUSES = frozenset({"PASS", "FAIL", "BLOCKED", "NOT_APPLICABLE"})
@@ -79,6 +79,7 @@ def generate_baseline(
                     "check_id": _string_field(check, "check_id"),
                     "profile": _string_field(check, "profile"),
                     "tier": check.get("tier"),
+                    "evidence": _normalised_failure_evidence(check, root),
                 }
             )
             for check in checks
@@ -293,6 +294,23 @@ def _is_repository_required_failure(
         and check.get("severity") == "ERROR"
         and check.get("status") == "FAIL"
     )
+
+
+def _normalised_failure_evidence(
+    check: Mapping[str, object], root: Path
+) -> str:
+    evidence = check.get("evidence_summary")
+    if not isinstance(evidence, str) or not evidence:
+        evidence = check.get("message")
+    if not isinstance(evidence, str):
+        raise AuditBaselineError(
+            "required failure has no string evidence_summary or message"
+        )
+    normalized = evidence.replace("\\", "/")
+    root_text = root.as_posix().rstrip("/")
+    if root_text:
+        normalized = normalized.replace(root_text, "<repo>")
+    return normalized
 
 
 def _baseline_errors(baseline: Mapping[str, object]) -> tuple[str, ...]:
